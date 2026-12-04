@@ -4,3 +4,9 @@
 build
 
 logs
+# Immutable export extracted by scripts/prepare_hardpact.sh
+models/nov29_14000_handoff/
+models/liquid_finetuned_24000_handoff/
+
+# Generated HardPACT verification logs and timing reports
+/docs/validation/**

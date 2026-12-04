@@ -17,14 +17,35 @@ class LinearKFObserver
 public:
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
-    explicit LinearKFObserver(const std::string &config_file_path, float dt) : dt_(dt)
+    // canonical_frames opts HardPACT into the audited conventions while the
+    // default preserves the original PACT path. All position/velocity states
+    // are world aligned; incoming gyro and proper acceleration are body aligned.
+    explicit LinearKFObserver(const std::string &config_file_path, float dt, bool canonical_frames=false) : dt_(dt), canonical_frames_(canonical_frames)
     {
         LoadParams(config_file_path);
         Setup();
     }
 
-    void Update(const unitree_go::msg::dds_::LowState_ &state)
+    void Update(const unitree_go::msg::dds_::LowState_ &state, int64_t timestamp=0)
     {
+        // HardPACT uses arrival timestamps, once per coherent sensor snapshot.
+        // Bound integration after a pause; bridge freshness/command watchdogs
+        // handle the stale state. DACT retains its historical estimator path.
+        if(canonical_frames_ && timestamp>0) {
+            if(timestamp==previous_timestamp_) return;
+            if(previous_timestamp_>0) {
+                // Integration and process covariance must use the same elapsed
+                // time. Clamping to 0.5--20 ms bounds numerical jumps; it does
+                // not certify freshness (the bridge makes that decision).
+                dt_=std::clamp(float(timestamp-previous_timestamp_)*1e-9f,.0005f,.02f);
+                A_.block<3,3>(0,3)=dt_*Eigen::Matrix3f::Identity();
+                B_.block<3,3>(3,0)=dt_*Eigen::Matrix3f::Identity();
+                Q0_.block<3,3>(0,0)=dt_/20*Eigen::Matrix3f::Identity();
+                Q0_.block<3,3>(3,3)=dt_*9.8f/20*Eigen::Matrix3f::Identity();
+                Q0_.block<12,12>(6,6)=dt_*Eigen::Matrix<float,12,12>::Identity();
+            }
+            previous_timestamp_=timestamp;
+        }
         Eigen::Matrix<float, 18, 18> Q = Eigen::Matrix<float, 18, 18>::Identity();
         Q.block<3, 3>(0, 0) = Q0_.block<3, 3>(0, 0) * process_noise_pimu_;
         Q.block<3, 3>(3, 3) = Q0_.block<3, 3>(3, 3) * process_noise_vimu_;
@@ -42,7 +63,12 @@ public:
                                      imu.quaternion()[2], imu.quaternion()[3]);
         body_quat = body_quat.norm() <= 1e-6f ? Eigen::Quaternionf::Identity() : body_quat.normalized();
         Rbw_ = body_quat.toRotationMatrix();
-        const Eigen::Matrix3f Rwb = Rbw_.transpose();
+        // Unitree quaternion is BODY -> WORLD. Legacy DACT used its inverse;
+        // corrected path is enabled for HardPACT without changing DACT behavior.
+        const Eigen::Matrix3f Rwb = canonical_frames_ ? Rbw_ : Eigen::Matrix3f(Rbw_.transpose());
+        // Despite the legacy member name Rbw_, it stores body->world rotation.
+        // A stationary tilted IMU measures R^T*[0,0,g]; rotate it, then subtract
+        // world gravity once. Rotating in the opposite direction creates drift.
         const Eigen::Vector3f a_world = Rwb * acc + Eigen::Vector3f(0.0f, 0.0f, -9.81f);
 
         Eigen::Matrix<float, 4, 1> foot_heights = Eigen::Matrix<float, 4, 1>::Zero();
@@ -55,6 +81,8 @@ public:
             const Eigen::Vector3f joints(state.motor_state()[i1].q(),
                                          state.motor_state()[i1 + 1].q(),
                                          state.motor_state()[i1 + 2].q());
+            // J below differentiates internally negated thigh/calf angles;
+            // apply that same coordinate conversion to their rates once.
             const Eigen::Vector3f qd(state.motor_state()[i1].dq(),
                                      -state.motor_state()[i1 + 1].dq(),
                                      -state.motor_state()[i1 + 2].dq());
@@ -62,7 +90,12 @@ public:
             Eigen::Matrix3f J = Eigen::Matrix3f::Zero();
             ComputeLegPositionAndJacobian(joints, leg, p_rel, J);
             const Eigen::Vector3f p_f = Rwb * p_rel;
+            // Relative foot velocity includes base rotation omega x p and
+            // the joint contribution, both in body axes before world rotation.
             const Eigen::Vector3f dp_f = Rwb * (gyro.cross(p_rel) + J * qd);
+            // Measured foot force weights this hardware-available KF only.
+            // It does not replace HardPACT's learned contact probabilities or
+            // learned height used by QP assembly.
             const float trust = std::clamp(
                 static_cast<float>(state.foot_force()[leg]) / sensor_airbag_contact_lower_, 0.0f, 1.0f);
             constexpr float high_suspect = 100.0f;
@@ -78,9 +111,12 @@ public:
         Eigen::Matrix<float, 28, 1> y;
         y << ps_, vs_, foot_heights;
         xhat_ = A_ * xhat_ + B_ * a_world;
-        const auto predicted_cov = A_ * P_ * A_.transpose() + Q;
-        const auto innovation_cov = C_ * predicted_cov * C_.transpose() + R;
-        const auto gain_rhs = predicted_cov * C_.transpose();
+        // Materialize these matrices: `auto` would retain lazy Eigen expressions
+        // referencing P_, which is overwritten below. That would make the
+        // covariance update depend on aliasing/evaluation order.
+        const Eigen::Matrix<float,18,18> predicted_cov = A_ * P_ * A_.transpose() + Q;
+        const Eigen::Matrix<float,28,28> innovation_cov = C_ * predicted_cov * C_.transpose() + R;
+        const Eigen::Matrix<float,18,28> gain_rhs = predicted_cov * C_.transpose();
         xhat_ += gain_rhs * innovation_cov.ldlt().solve(y - C_ * xhat_);
         P_ = (Eigen::Matrix<float, 18, 18>::Identity() -
               gain_rhs * innovation_cov.ldlt().solve(C_)) * predicted_cov;
@@ -89,8 +125,17 @@ public:
 
     std::array<float, 3> GetEstimatedPosition() const { return ToArray(xhat_.block<3, 1>(0, 0)); }
     std::array<float, 3> GetEstimatedVelocityWorld() const { return ToArray(xhat_.block<3, 1>(3, 0)); }
-    std::array<float, 3> GetEstimatedVelocityBody() const { return ToArray(Rbw_ * xhat_.block<3, 1>(3, 0)); }
+    // In the audited path, invert body->world to expose the body-frame velocity
+    // needed by Pinocchio's free-flyer tangent vector and the controller.
+    std::array<float, 3> GetEstimatedVelocityBody() const { return ToArray((canonical_frames_ ? Eigen::Matrix3f(Rbw_.transpose()) : Rbw_) * xhat_.block<3, 1>(3, 0)); }
 
+    // Public audit hook: Jacobian with respect to canonical Unitree joint
+    // angles, rather than the internal negated thigh/calf coordinates.
+    // Chain rule for tests/external callers: d p/d q_unitree = J_internal *
+    // diag(1,-1,-1). Update() instead uses J_internal and converted rates.
+    void LegKinematics(const Eigen::Vector3f& q,int leg,Eigen::Vector3f& p,Eigen::Matrix3f& J) const {
+        ComputeLegPositionAndJacobian(q,leg,p,J);J.col(1)*=-1;J.col(2)*=-1;
+    }
 private:
     template <typename T>
     static void LoadOptional(const YAML::Node &cfg, const char *key, T &value)
@@ -144,6 +189,9 @@ private:
     {
         const float side = (leg == 0 || leg == 2) ? -1.0f : 1.0f;
         const float s1 = std::sin(q[0]), c1 = std::cos(q[0]);
+        // Thigh/calf angles are negated inside this geometric convention;
+        // Update likewise negates their velocities. J differentiates those
+        // internal angles, so signs are applied exactly once, not twice.
         const float s2 = std::sin(-q[1]), c2 = std::cos(-q[1]);
         const float s3 = std::sin(-q[2]), c3 = std::cos(-q[2]);
         const float c23 = c2 * c3 - s2 * s3, s23 = s2 * c3 + c2 * s3;
@@ -166,6 +214,8 @@ private:
 
     static std::array<float, 3> ToArray(const Eigen::Vector3f &v) { return {v[0], v[1], v[2]}; }
 
+    // State: world base position (3), world base velocity (3), then four world
+    // foot positions (12). No simulator root-truth signal enters this filter.
     Eigen::Matrix<float, 18, 1> xhat_ = Eigen::Matrix<float, 18, 1>::Zero();
     Eigen::Matrix<float, 12, 1> ps_ = Eigen::Matrix<float, 12, 1>::Zero(), vs_ = ps_;
     Eigen::Matrix<float, 18, 18> A_, Q0_, P_;
@@ -174,6 +224,8 @@ private:
     Eigen::Matrix<float, 28, 18> C_;
     Eigen::Matrix3f Rbw_ = Eigen::Matrix3f::Identity();
     float dt_ = 0.002f;
+    bool canonical_frames_ = false;
+    int64_t previous_timestamp_ = 0;
     float process_noise_pimu_ = 0.02f, process_noise_vimu_ = 0.02f, process_noise_pfoot_ = 0.002f;
     float sensor_noise_pimu_rel_foot_ = 0.001f, sensor_noise_vimu_rel_foot_ = 0.1f;
     float sensor_noise_zfoot_ = 0.001f, sensor_airbag_contact_lower_ = 15.0f;

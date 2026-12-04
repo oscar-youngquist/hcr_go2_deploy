@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <iomanip>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -11,6 +12,10 @@
 
 #include "conversion.hpp"
 #include "pact_controller.hpp"
+#include "command_watchdog.hpp"
+#ifdef HARDPACT_ENABLED
+#include "hardpact_controller.hpp"
+#endif
 
 using namespace unitree::common;
 using namespace unitree::robot;
@@ -54,39 +59,68 @@ const char *StateName(unsigned int state)
 HardwareBridge::HardwareBridge(const std::string &config_file_path,
                                const std::filesystem::path &log_file_path,
                                bool deactivate_service)
-    : ctrl(new PACTController(config_file_path)),
+    :
       log_file_path(log_file_path),
       config_file_path(config_file_path),
       deactivate_motion_service(deactivate_service)
 {
-    const PACTRLCfg cfg(config_file_path);
-    if (cfg.command_limit_max_abs.size() != 3)
-        throw std::runtime_error("command_limit_max_abs must contain [linear_x, linear_y, angular_z]");
-    if (std::any_of(cfg.command_limit_max_abs.begin(), cfg.command_limit_max_abs.end(),
-                    [](float limit) { return limit < 0.0f; }))
-        throw std::runtime_error("command_limit_max_abs values must be non-negative");
-    gamepad.setCommandLimits({cfg.command_limit_max_abs[0],
-                              cfg.command_limit_max_abs[1],
-                              cfg.command_limit_max_abs[2]});
-    if (cfg.lowstate_timeout_ms <= 0 || cfg.log_flush_count <= 0 || cfg.log_loop_dt <= 0.0f)
-        throw std::runtime_error("watchdog and logging intervals/counts must be positive");
-    lowstate_timeout_ns = static_cast<int64_t>(cfg.lowstate_timeout_ms) * 1'000'000;
-    log_flush_count = static_cast<size_t>(cfg.log_flush_count);
-    log_loop_period_us = static_cast<uint64_t>(cfg.log_loop_dt * 1'000'000.0f);
+    const auto cfg = YAML::LoadFile(config_file_path);
+    // Select the controller explicitly; read only common transport settings
+    // here so HardPACT never inherits PACT's policy-specific parameter loader.
+    hardpact_mode = cfg["controller"] && cfg["controller"].as<std::string>() == "hardpact";
+#ifdef HARDPACT_ENABLED
+    if (hardpact_mode) ctrl = new HardPACTController(config_file_path);
+#else
+    if (hardpact_mode) throw std::runtime_error("Build with -DHARDPACT=ON");
+#endif
+    if (!ctrl) ctrl = new PACTController(config_file_path);
+    auto limits = cfg["command_limit_max_abs"] ? cfg["command_limit_max_abs"].as<std::vector<float>>() : std::vector<float>{1,.5,1};
+    if (limits.size()!=3 || std::any_of(limits.begin(), limits.end(), [](float x){return !std::isfinite(x)||x<0;}))
+        throw std::runtime_error("command_limit_max_abs must contain three finite nonnegative limits");
+    gamepad.setCommandLimits({limits[0],limits[1],limits[2]});
+    auto milliseconds = [&](const char* name,int fallback) {
+        int value=cfg[name]?cfg[name].as<int>():fallback;
+        if(value<=0) throw std::runtime_error(std::string("Invalid interval: ")+name);
+        return int64_t(value)*1'000'000;
+    };
+    lowstate_timeout_ns=milliseconds("lowstate_timeout_ms",100);
+    command_timeout_ns=milliseconds("command_timeout_ms",100);
+    // Command age is checked by the independent publisher. The 5 ms compute
+    // deadline also rejects a result that finishes late, even if sensors remain
+    // fresh. Preserve the legacy controller's timing unless HardPACT is chosen.
+    command_deadline_ns=hardpact_mode?milliseconds("command_deadline_ms",5):0;
+    log_flush_count=cfg["log_flush_count"]?cfg["log_flush_count"].as<size_t>():500;
+    double log_dt=cfg["log_loop_dt"]?cfg["log_loop_dt"].as<double>():.05;
+    if(!log_flush_count||!std::isfinite(log_dt)||log_dt<=0) throw std::runtime_error("Invalid logging interval/count");
+    log_loop_period_us=static_cast<uint64_t>(log_dt*1e6);
     log_buffer.reserve(log_flush_count);
-    if (cfg.use_kalman_filter)
-        torso_estimator = std::make_unique<LinearKFObserver>(config_file_path, cfg.dt);
+    // HardPACT opts into audited body/world rotations, joint signs and
+    // timestamp-based integration. Legacy PACT keeps its estimator conventions.
+    if (!cfg["use_kalman_filter"] || cfg["use_kalman_filter"].as<bool>())
+        torso_estimator=std::make_unique<LinearKFObserver>(config_file_path,cfg["dt"].as<float>(),hardpact_mode);
+    else if(hardpact_mode) throw std::runtime_error("HardPACT requires timestamped hardware velocity estimation");
 }
 
 HardwareBridge::~HardwareBridge()
 {
+    // RecurrentThread::Wait requests termination and waits for its callback;
+    // resetting the SDK shared_ptr alone does not join before freeing captures.
+    // This also covers a worker-preparation exception, when run() unwinds before
+    // publication begins. Keep ctrl and all mutexes alive until callbacks stop.
+    for(auto* worker:{&low_cmd_write_thread,&control_thread,&status_thread,&logging_thread}) {
+        if(*worker) {(*worker)->Wait();worker->reset();}
+    }
+    lowstate_subscriber.reset();
     delete ctrl;
 }
 
 void HardwareBridge::run()
 {
+    // Load, verify and prime the module before DDS publication. Thread-local
+    // runtime setup still must run on the recurrent owner in StartControlThread.
     ctrl->loadParam();
     ctrl->loadPolicy();
+    if(hardpact_mode) state_machine.SetPeriod(ctrl->dt);
     InitDdsModel();
     logging_thread = CreateRecurrentThreadEx(
         "logging", UT_CPU_ID_NONE, log_loop_period_us, &HardwareBridge::LoggingLoop, this);
@@ -101,8 +135,11 @@ void HardwareBridge::run()
 
 void HardwareBridge::ReleaseMotionMode()
 {
-    motion_switcher_client.SetTimeout(10.0f);
-    motion_switcher_client.Init();
+    // SDK client construction itself depends on DDS. Delay it until the real
+    // hardware path, after DDS initialization; mock transport never enters here.
+    motion_switcher_client=std::make_unique<unitree::robot::b2::MotionSwitcherClient>();
+    motion_switcher_client->SetTimeout(10.0f);
+    motion_switcher_client->Init();
 
     constexpr int kMaximumReleaseAttempts = 10;
     for (int attempt = 0; attempt <= kMaximumReleaseAttempts; ++attempt)
@@ -110,7 +147,7 @@ void HardwareBridge::ReleaseMotionMode()
         std::string robot_form;
         std::string motion_name;
         const int32_t check_result =
-            motion_switcher_client.CheckMode(robot_form, motion_name);
+            motion_switcher_client->CheckMode(robot_form, motion_name);
         if (check_result != 0)
         {
             throw std::runtime_error(
@@ -137,7 +174,7 @@ void HardwareBridge::ReleaseMotionMode()
         std::cout << "Releasing high-level motion mode: form='" << robot_form
                   << "' mode='" << motion_name << "' (attempt " << (attempt + 1)
                   << '/' << kMaximumReleaseAttempts << ")" << std::endl;
-        const int32_t release_result = motion_switcher_client.ReleaseMode();
+        const int32_t release_result = motion_switcher_client->ReleaseMode();
         if (release_result != 0)
         {
             throw std::runtime_error(
@@ -171,9 +208,7 @@ void HardwareBridge::StartControl()
 
     std::cout << "Start!" << std::endl;
     Damping();
-    const auto control_period_us = static_cast<uint64_t>(ctrl->dt * 1'000'000.0f);
-    control_thread = CreateRecurrentThreadEx(
-        "ctrl", UT_CPU_ID_NONE, control_period_us, &HardwareBridge::RobotControl, this);
+    StartControlThread();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     StartSendCmd();
     std::cout << "Start Send Cmd!" << std::endl;
@@ -184,11 +219,34 @@ void HardwareBridge::StartControl()
     while (true) std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
+void HardwareBridge::StartControlThread()
+{
+    // The promise is an explicit publication barrier. A fixed sleep is not a
+    // bound on JIT/BLAS initialization, and warming a temporary thread would
+    // leave the real worker uninitialized. The callback retains this same OS
+    // thread for preparation and all later state/estimator/controller updates.
+    auto ready=std::make_shared<std::promise<void>>();
+    auto prepared=ready->get_future();
+    const auto period=static_cast<uint64_t>(ctrl->dt*1'000'000.0f);
+    control_thread=CreateRecurrentThreadEx("ctrl",UT_CPU_ID_NONE,period,
+        [this,ready,initialized=false,failed=false]() mutable {
+            if(failed) return;
+            if(!initialized) {
+                try {ctrl->prepareControlThread();initialized=true;ready->set_value();}
+                catch(...) {failed=true;ready->set_exception(std::current_exception());return;}
+            }
+            RobotControl();
+        });
+    // Propagate a preparation failure before StartSendCmd can publish anything.
+    prepared.get();
+}
+
+// Callback ownership ends at a coherent packet/timestamp copy. Estimation and
+// robot_interface updates occur on the control thread, outside this DDS callback.
 void HardwareBridge::LowStateMessageHandler(const void *message)
 {
     std::lock_guard<std::mutex> lock(state_mutex);
     state = *static_cast<const unitree_go::msg::dds_::LowState_ *>(message);
-    robot_interface.SetState(state);
     last_lowstate_time_ns.store(SteadyTimeNs(), std::memory_order_release);
     motor0_position.store(state.motor_state()[0].q(), std::memory_order_relaxed);
     motor0_mode.store(state.motor_state()[0].mode(), std::memory_order_relaxed);
@@ -205,11 +263,9 @@ void HardwareBridge::IntegrateGamepad()
 void HardwareBridge::LowCmdWriteHandler()
 {
     std::lock_guard<std::mutex> lock(cmd_mutex);
-    if (!IsLowStateFresh())
-    {
-        ApplyDampingCommand();
-        watchdog_active.store(true, std::memory_order_relaxed);
-    }
+    // Runs even if inference or a QP stalls. Check and replace the packet
+    // under the same lock as publication, including recomputing damping CRC.
+    GuardCommand(SteadyTimeNs());
     const bool succeeded = lowcmd_publisher->Write(cmd);
     lowcmd_attempt_count.fetch_add(1, std::memory_order_relaxed);
     if (succeeded) lowcmd_success_count.fetch_add(1, std::memory_order_relaxed);
@@ -248,8 +304,26 @@ void HardwareBridge::PrintStatus()
               << desired_motor0_position.load(std::memory_order_relaxed)
               << " motor0_kp=" << desired_motor0_kp.load(std::memory_order_relaxed)
               << " watchdog=" << (watchdog_active.load(std::memory_order_relaxed) ? "ACTIVE" : "ok")
+              << " deadline_misses=" << deadline_misses.load()
               << " button_events:" << button_text.str()
               << std::endl;
+    ReportDeadline();
+}
+
+void HardwareBridge::ReportDeadline()
+{
+    DeadlineRecord fault;
+    {std::lock_guard<std::mutex> lock(deadline_mutex);fault=last_deadline;}
+    if(fault.count==reported_deadline_count) return;
+    reported_deadline_count=fault.count;
+    // This status-thread diagnostic also works when CSV logging is disabled.
+    // elapsed includes state processing and time waiting for the command lock;
+    // the nested phase values describe only this update's controller work.
+    std::cout<<"[deadline] count="<<fault.count<<" from="<<StateName(fault.state)
+        <<" elapsed_us="<<fault.elapsed_us<<" budget_us="<<command_deadline_ns/1000
+        <<" inference_us="<<fault.inference_us<<" dynamics_us="<<fault.dynamics_us
+        <<" assembly_us="<<fault.assembly_us<<" primary_us="<<fault.primary_us
+        <<" recovery_us="<<fault.recovery_us<<" action=DAMPING"<<std::endl;
 }
 
 void HardwareBridge::StartSendCmd()
@@ -275,8 +349,12 @@ void HardwareBridge::InitLowCmd()
     }
 }
 
+// Caller holds cmd_mutex. Publish all motor fields, source/production times and
+// CRC as one generation; the publisher must never see a partially updated frame.
 void HardwareBridge::SetCmd()
 {
+    last_command_time_ns=SteadyTimeNs();
+    command_source_time_ns=robot_interface.sensor_time_ns;
     for (size_t i = 0; i < 12; ++i)
     {
         auto &motor = cmd.motor_cmd()[i];
@@ -302,7 +380,19 @@ void HardwareBridge::UpdateStateMachine()
 
 void HardwareBridge::RobotControl()
 {
-    if (!IsLowStateFresh())
+    const auto started=SteadyTimeNs();
+    unitree_go::msg::dds_::LowState_ snapshot;
+    int64_t timestamp;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        snapshot=state;
+        timestamp=last_lowstate_time_ns.load(std::memory_order_acquire);
+    }
+    // The estimator, controller and gamepad consume this same captured packet.
+    // Release state_mutex before expensive computation so arrivals can continue.
+    ProcessSnapshot(snapshot,timestamp);
+    if(command_fault.exchange(false)) state_machine.Stop();
+    if (!IsLowStateFresh() || robot_interface.sensor_time_ns==0)
     {
         watchdog_active.store(true, std::memory_order_relaxed);
         state_machine.Stop();
@@ -316,7 +406,8 @@ void HardwareBridge::RobotControl()
         return;
     }
     watchdog_active.store(false, std::memory_order_relaxed);
-    IntegrateGamepad();
+    std::memcpy(remote.buff,snapshot.wireless_remote().data(),sizeof(remote.buff));
+    gamepad.update(remote.RF_RX);
     HandleLoggingButtons();
     UpdateStateMachine();
     reported_state.store(static_cast<unsigned int>(state_machine.state),
@@ -328,16 +419,10 @@ void HardwareBridge::RobotControl()
     if (gamepad.A.on_press) buttons |= 1U << 3;
     if (gamepad.B.on_press) buttons |= 1U << 4;
     if (buttons != 0) reported_buttons.fetch_or(buttons, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(state_mutex);
-        if (torso_estimator)
-        {
-            torso_estimator->Update(state);
-            robot_interface.SetTorsoEstimate(torso_estimator->GetEstimatedPosition(),
-                                             torso_estimator->GetEstimatedVelocityWorld(),
-                                             torso_estimator->GetEstimatedVelocityBody());
-        }
-        ctrl->GetInput(robot_interface, gamepad);
+    try { ctrl->GetInput(robot_interface, gamepad); }
+    catch(const std::exception& e) {
+        std::cerr << "Invalid controller input: " << e.what() << std::endl;
+        state_machine.Stop(); command_fault.store(true);
     }
 
     switch (state_machine.state)
@@ -345,13 +430,16 @@ void HardwareBridge::RobotControl()
     case STATES::SIT: Sitting(); break;
     case STATES::STAND: Standing(); break;
     case STATES::DAMPING: Damping(); break;
-    case STATES::CTRL: UserControlStep(true); break;
+    case STATES::CTRL:
+        try { UserControlStep(true); }
+        catch(const std::exception& e) {
+            std::cerr << "Controller stopped: " << e.what() << std::endl;
+            state_machine.Stop(); Damping(); command_fault.store(true);
+        }
+        break;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(cmd_mutex);
-        SetCmd();
-    }
+    CommitControl(started);
     LogCurrentRobotInterface();
     ++control_iteration;
 }
@@ -395,6 +483,13 @@ void HardwareBridge::Damping(float kd)
     robot_interface.kp.fill(0.0f);
     robot_interface.kd.fill(kd);
     robot_interface.tau_ff.fill(0.0f);
+    // If a result was discarded, log the damping command actually selected,
+    // not the torque from that rejected controller update. tau_est stays separate.
+    if(hardpact_mode) for(int i=0;i<12;++i) {
+        const float requested=std::isfinite(robot_interface.jvel[i])?-kd*robot_interface.jvel[i]:0;
+        robot_interface.requested_total_torque[i]=requested;
+        robot_interface.selected_total_torque[i]=std::clamp(requested,-ctrl->jtau_lim[i],ctrl->jtau_lim[i]);
+    }
 }
 
 void HardwareBridge::Sitting()
@@ -405,7 +500,9 @@ void HardwareBridge::Sitting()
 
 void HardwareBridge::Standing()
 {
-    ctrl->DummyCalculate();
+    // HardPACT was primed before the loop; avoid extra JIT calls in standing
+    // while retaining the pre-existing PACT standing behavior.
+    if (!hardpact_mode) ctrl->DummyCalculate();
     state_machine.Standing(*ctrl);
     robot_interface.jpos_des = ctrl->jpos_des;
 }
@@ -413,6 +510,15 @@ void HardwareBridge::Standing()
 void HardwareBridge::UserControlStep(bool send_cmd)
 {
     ctrl->Calculate();
+#ifdef HARDPACT_ENABLED
+    if(hardpact_mode) {
+        const auto& diag=static_cast<HardPACTController*>(ctrl)->diagnostics();
+        for(int i=0;i<12;++i) {
+            robot_interface.requested_total_torque[i]=diag.requested_total[i];
+            robot_interface.selected_total_torque[i]=diag.selected_total[i];
+        }
+    }
+#endif
     if (send_cmd)
     {
         robot_interface.jpos_des = ctrl->jpos_des;
@@ -427,6 +533,10 @@ bool HardwareBridge::IsLowStateFresh() const
     return last != 0 && SteadyTimeNs() - last <= lowstate_timeout_ns;
 }
 
+// Publisher-side fail-safe, with cmd_mutex held. It changes only the wire packet
+// and diagnostic atomics, not estimator/controller/state-machine data. Deliberately
+// leave command timestamps untouched so repeatedly publishing damping cannot
+// rejuvenate the command generation which caused the watchdog trip.
 void HardwareBridge::ApplyDampingCommand(float kd)
 {
     for (size_t i = 0; i < 12; ++i)
@@ -488,6 +598,16 @@ void HardwareBridge::LogCurrentRobotInterface()
     entry.time_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - log_time_zero).count();
     entry.state = state_machine.state;
+#ifdef HARDPACT_ENABLED
+    if(hardpact_mode) {
+        const auto& d=static_cast<HardPACTController*>(ctrl)->diagnostics();
+        // Candidate residual/objective/gap refer to the last QP solve, before
+        // execution clipping. Read alongside state and selected torque: during
+        // damping these are not certificates for the packet now being issued.
+        entry.hardpact_diagnostics={double(d.result.stage),d.result.residual,d.result.objective,d.result.gap,
+            d.inference_us,d.dynamics_us,d.assembly_us,d.result.primary_us,d.result.recovery_us,d.total_us};
+    }
+#endif
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         entry.robot = robot_interface;
@@ -526,6 +646,12 @@ void HardwareBridge::WriteLogHeader()
     AppendArrayHeaders<12>(log_file, "kp");
     AppendArrayHeaders<12>(log_file, "kd");
     AppendArrayHeaders<12>(log_file, "tau_ff");
+    if(hardpact_mode) {
+        AppendArrayHeaders<12>(log_file,"requested_total_torque");
+        AppendArrayHeaders<12>(log_file,"selected_total_torque");
+        AppendArrayHeaders<12>(log_file,"completed_total_torque");
+        log_file<<",sensor_time_ns,completed_torque_time_ns,qp_stage,normalized_residual,objective,gap,inference_us,dynamics_us,assembly_us,primary_us,recovery_us,controller_us";
+    }
     log_file << '\n';
 }
 
@@ -544,6 +670,125 @@ void HardwareBridge::WriteBufferedLogEntries(const std::vector<RobotLogEntry> &e
         AppendArrayValues(log_file, robot.torso_vel_body_est); AppendArrayValues(log_file, robot.cmd);
         AppendArrayValues(log_file, robot.jpos_des); AppendArrayValues(log_file, robot.jvel_des);
         AppendArrayValues(log_file, robot.kp); AppendArrayValues(log_file, robot.kd);
-        AppendArrayValues(log_file, robot.tau_ff); log_file << '\n';
+        AppendArrayValues(log_file, robot.tau_ff);
+        if(hardpact_mode) {
+            AppendArrayValues(log_file,robot.requested_total_torque);
+            AppendArrayValues(log_file,robot.selected_total_torque);
+            AppendArrayValues(log_file,robot.completed_total_torque);
+            log_file<<','<<robot.sensor_time_ns<<','<<robot.completed_torque_time_ns;
+            for(double v:entry.hardpact_diagnostics) log_file<<','<<v;
+        }
+        log_file << '\n';
     }
+}
+
+// Control-thread only. A malformed packet gets timestamp zero and cannot enter
+// the persistent KF. SetState takes a mutable message, so use a private copy.
+void HardwareBridge::ProcessSnapshot(const unitree_go::msg::dds_::LowState_& snapshot,int64_t timestamp)
+{
+    auto copy=snapshot;
+    robot_interface.SetState(copy);
+    robot_interface.sensor_time_ns=timestamp;
+    auto finite=[](const auto& values) {return std::all_of(values.begin(),values.end(),[](float x){return std::isfinite(x);});};
+    float norm=0;for(float x:robot_interface.quat) norm+=x*x;
+    if(!finite(robot_interface.jpos)||!finite(robot_interface.jvel)||!finite(robot_interface.quat)||
+       !finite(robot_interface.gyro)||!finite(robot_interface.acc)||norm<1e-6f) {
+        robot_interface.sensor_time_ns=0;
+        return; // Never poison the persistent estimator with an invalid sample.
+    }
+    if(torso_estimator) {
+        torso_estimator->Update(snapshot,timestamp);
+        robot_interface.SetTorsoEstimate(torso_estimator->GetEstimatedPosition(),
+            torso_estimator->GetEstimatedVelocityWorld(),torso_estimator->GetEstimatedVelocityBody());
+    }
+    // Snapshot the preceding issued packet. Reconstruct PD+FF at fresh joint
+    // state, then actuator saturation. This is a hardware approximation to the
+    // previous completed physics substep, kept distinct from motor tau_est.
+    // This may be a watchdog damping packet, not the controller's last desired
+    // packet. Reconstruct what the publisher currently owns at the new q/qd.
+    std::lock_guard<std::mutex> lock(cmd_mutex);
+    for(int i=0;i<12;++i) {
+        const auto& motor=cmd.motor_cmd()[i];
+        const float total=motor.kp()*(motor.q()-robot_interface.jpos[i])+
+            motor.kd()*(motor.dq()-robot_interface.jvel[i])+motor.tau();
+        robot_interface.completed_total_torque[i]=std::clamp(total,-ctrl->jtau_lim[i],ctrl->jtau_lim[i]);
+    }
+    robot_interface.completed_torque_time_ns=timestamp;
+}
+// The budget starts before snapshot processing, so it includes estimation and
+// inference as well as the QP. This check cannot preempt a blocked solver; the
+// independent publisher's age watchdog handles that case while computation runs.
+void HardwareBridge::CommitControl(int64_t started)
+{
+    std::lock_guard<std::mutex> lock(cmd_mutex);
+    // Waiting behind publication also consumes this update's budget.
+    const auto now=SteadyTimeNs();
+    if((command_deadline_ns>0 && now-started>command_deadline_ns) || command_fault.load()) {
+        if(command_deadline_ns>0 && now-started>command_deadline_ns) {
+            DeadlineRecord fault;fault.count=++deadline_misses;
+            fault.state=static_cast<unsigned int>(state_machine.state);fault.elapsed_us=(now-started)/1000.;
+#ifdef HARDPACT_ENABLED
+            if(hardpact_mode&&state_machine.state==STATES::CTRL) {
+                const auto& d=static_cast<HardPACTController*>(ctrl)->diagnostics();
+                fault.inference_us=d.inference_us;fault.dynamics_us=d.dynamics_us;fault.assembly_us=d.assembly_us;
+                fault.primary_us=d.result.primary_us;fault.recovery_us=d.result.recovery_us;
+            }
+#endif
+            {std::lock_guard<std::mutex> lock(deadline_mutex);last_deadline=fault;}
+        }
+        state_machine.Stop(); Damping();
+        // A late solve cannot overwrite the publisher's watchdog damping.
+    }
+    // Commit a fresh damping generation if the update was late or faulted.
+    // Never stamp a late QP result as a new valid control command.
+    SetCmd();
+}
+// Exercise the same parameter, priming and state-machine code with no DDS
+// initialization, publisher, recurrent thread or motion-service interaction.
+void HardwareBridge::initializeDryRun()
+{
+    ctrl->loadParam();ctrl->loadPolicy();if(hardpact_mode) state_machine.SetPeriod(ctrl->dt);InitLowCmd();Damping();
+}
+unitree_go::msg::dds_::LowCmd_ HardwareBridge::dryRunStep(
+    const unitree_go::msg::dds_::LowState_& sample,const std::array<float,3>& command,bool enter_control,
+    int64_t sensor_timestamp,const std::array<float,12>* completed_total)
+{
+    const auto started=SteadyTimeNs();
+    last_lowstate_time_ns.store(started);
+    ProcessSnapshot(sample,sensor_timestamp>0?sensor_timestamp:started);
+    // Only the mock/simulator supplies completed actuator torque explicitly.
+    // The real hardware path uses the approximation in ProcessSnapshot. Sensor
+    // timestamps may follow simulated time here; deadline measurement above and
+    // in CommitControl always uses elapsed host steady-clock time.
+    if(completed_total) robot_interface.completed_total_torque=*completed_total;
+    gamepad.ly=command[0];gamepad.lx=-command[1];gamepad.rx=-command[2];
+    if(enter_control) {state_machine.Ctrl();CtrlCallback();}
+    try {
+        ctrl->GetInput(robot_interface,gamepad);
+        if(state_machine.state==STATES::CTRL) UserControlStep(true);else Damping();
+    } catch(...) {state_machine.Stop();Damping();throw;}
+    CommitControl(started);
+    return cmd;
+}
+
+// Caller holds cmd_mutex. Latch the fault so an in-flight solve cannot overwrite
+// damping; the control thread, not this publisher callback, performs Stop().
+void HardwareBridge::GuardCommand(int64_t now)
+{
+    if (!commandCanPublish(now,last_lowstate_time_ns.load(std::memory_order_acquire),
+                           last_command_time_ns,command_source_time_ns,
+                           lowstate_timeout_ns,command_timeout_ns) || command_fault.load())
+    {
+        command_fault.store(true);
+        ApplyDampingCommand();
+        watchdog_active.store(true, std::memory_order_relaxed);
+    }
+}
+// Same guard as live publication, with an injected monotonic timestamp to test
+// stalled-command and stale-sensor behavior without sleeping or sending DDS.
+unitree_go::msg::dds_::LowCmd_ HardwareBridge::dryRunWatchdog(int64_t now)
+{
+    std::lock_guard<std::mutex> lock(cmd_mutex);
+    GuardCommand(now);
+    return cmd;
 }

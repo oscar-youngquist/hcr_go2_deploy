@@ -1,0 +1,41 @@
+# Explicit opt-in to the pinned liquid-finetuned model_24000 export.
+# HardPACT transport/controller configuration. Numerical QP weights, scales,
+# friction, limits and acceptance come from the verified bundle's qp_settings.
+controller: hardpact
+# Relative to this YAML file, not the process working directory.
+hardpact_bundle: ../models/liquid_finetuned_24000_handoff
+# False selects the nominal baseline through the same inference/mechanics path.
+hardpact_qp_enabled: true
+# Fresh-state control period; the controller runs exported inference every four
+# substeps (20 ms). This is also the QP constraint horizon, not its velocity-
+# tracking objective horizon (20 ms), which is pinned separately in the contract.
+dt: 0.005
+# Joystick command bounds: forward m/s, lateral m/s, yaw rad/s.
+command_limit_max_abs: [1.0, 0.5, 1.0]
+# Independent host monotonic-clock checks: newest sensor/source sample age,
+# then completed-command age. A stalled solver cannot renew a held command by
+# receiving fresh sensor packets or repeatedly publishing its old packet.
+lowstate_timeout_ms: 30
+command_timeout_ms: 15
+# Finish after the 5 ms deadline: discard result and latch DAMPING.
+command_deadline_ms: 5
+# Hardware-available body velocity comes from IMU/joint/foot-force estimation.
+# QP height/contact remain the learned export outputs. estimator_dt initializes
+# the filter; the audited path then integrates each distinct sensor timestamp.
+use_kalman_filter: true
+estimator_dt: 0.005
+# Buffer/flush settings; logging overhead still belongs to the host runtime
+# and these settings do not establish a hard real-time scheduling guarantee.
+log_flush_count: 500
+log_loop_dt: 0.05
+# Physical Unitree branch gains: kp in Nm/rad, kd in Nm/(rad/s). They are applied
+# once; the FF wire field is already Nm. Standing uses its separate transition
+# gains; controlled motion uses the endpoint-QP/FF-reconstruction gains below.
+stand_kp: 60.0
+stand_kd: 5.0
+ctrl_kp: 30.0
+ctrl_kd: 0.75
+# Canonical order: FR, FL, RR, RL; hip, thigh, calf within each leg; radians.
+# Standing defaults and QP joint envelopes are defined by the pinned controller
+# contract, not inherited from DACT's position clipping settings.
+sit_pos: [0.04, 1.3, -2.70, -0.02, 1.29, -2.70, -0.33, 1.27, -2.70, 0.32, 1.28, -2.70]

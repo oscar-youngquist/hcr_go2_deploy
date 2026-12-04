@@ -48,6 +48,8 @@ target_link_libraries(go2_system
 add_executable(go2_deploy
     src/main.cpp)
 
+target_compile_definitions(go2_deploy PRIVATE GO2_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+
 target_link_libraries(go2_deploy
     go2_system
 )
@@ -74,3 +76,10 @@ target_link_libraries(dds_connectivity_test
 #   -DPACT_CUDA_ROOT=/usr/local/cuda \
 #   -DPACT_TORCH_ROOT=/home/unitree/.local/lib/python3.8/site-packages/torch \
 #   -DPACT_UNITREE_SDK2_ROOT=/opt/unitree_robotics
+
+# Opt in without adding Pinocchio/ProxQP requirements to existing PACT builds.
+# All HardPACT-specific targets and fixtures are contained in this include.
+option(HARDPACT "Build pinned full-substep HardPACT controller" OFF)
+if(HARDPACT)
+    include(cmake/hardpact.cmake)
+endif()

@@ -15,6 +15,10 @@ public:
     virtual ~BasicUserController() = default;
     virtual void loadParam() = 0;
     virtual void loadPolicy() = 0;
+    // Called once on the thread that will own control, before timed updates or
+    // command publication. Default preserves controllers with no thread-local
+    // runtime setup; loading a policy on the main thread is a separate step.
+    virtual void prepareControlThread() {}
     virtual void reset(BasicRobotInterface &, Gamepad &) = 0;
     virtual void GetInput(BasicRobotInterface &, Gamepad &) = 0;
     virtual void DummyCalculate() = 0;

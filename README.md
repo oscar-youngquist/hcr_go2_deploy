@@ -235,3 +235,14 @@ emergency stop available, and validate the state transitions before enabling PAC
 
 - [unitree_sdk2](https://github.com/unitreerobotics/unitree_sdk2)
 - [unitree_mujoco](https://github.com/unitreerobotics/unitree_mujoco/tree/main)
+
+The optional native full-substep HardPACT controller is documented in
+[docs/HARDPACT.rst](docs/HARDPACT.rst), with measured results and unresolved
+conformance/deployment gaps in [docs/VALIDATION.rst](docs/VALIDATION.rst).
+The liquid-finetuned checkpoint and longer flat-ground tracking/torque tests
+are covered in [docs/EXTENDED_VALIDATION.rst](docs/EXTENDED_VALIDATION.rst).
+Visual startup support, the lit checkerboard scene, joystick launch commands
+and startup regression results are in [docs/VISUAL_STARTUP.rst](docs/VISUAL_STARTUP.rst).
+The live control-entry deadline fix and worker-thread regressions are in
+[docs/CONTROL_THREAD.rst](docs/CONTROL_THREAD.rst).
+The default PACT/DACT controller remains available with `HARDPACT=OFF`.

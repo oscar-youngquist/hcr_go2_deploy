@@ -56,6 +56,10 @@ namespace unitree::common
             standing_count = standing_count > standing_duration? standing_duration : standing_count;
         }
 
+        // Called for HardPACT after loading its 5 ms period. Preserve the
+        // original one-second stand interpolation when changing loop frequency;
+        // legacy PACT retains its existing iteration counts without this call.
+        void SetPeriod(float dt) { standing_duration = std::max(1,int(1.0f/dt+.5f)); }
         STATES state;
     protected:
         int standing_count = 0; // 进入站立状态后开始计数, 用于线性插值
@@ -67,6 +71,12 @@ namespace unitree::common
     class PACTStateMachine: public SimpleStateMachine
     {
     public:
+        // Sitting spans two seconds in physical time, independently of the
+        // policy's slower 50 Hz inference cadence inside the 200 Hz controller.
+        void SetPeriod(float dt) {
+            SimpleStateMachine::SetPeriod(dt);
+            sitting_duration=std::max(1,int(2.0f/dt+.5f));
+        }
         bool Sit()
         {
             if(state == STATES::DAMPING || state == STATES::STAND)

@@ -67,8 +67,22 @@ namespace unitree::common
             }
         }
 
-        std::array<float, 12> jpos, jvel, tau;
-        std::array<float, 4> quat;
+        // tau is measured/estimated motor torque; completed_total_torque is a
+        // separate timestamped reconstructed execution input for HardPACT.
+        // Host steady-clock nanoseconds (or injected mock clock), zero = invalid.
+        // completed_torque_time is the sensor snapshot at which reconstruction
+        // was evaluated, not a separately measured motor-torque sample time.
+        int64_t sensor_time_ns = 0, completed_torque_time_ns = 0;
+        // All torque arrays are Nm, ordered FR/FL/RR/RL x hip/thigh/calf.
+        // requested = fresh PD + held neural FF, before actuator saturation;
+        // selected = total after QP selection and per-joint correction caps;
+        // completed = preceding packet's saturated PD+FF at fresh q/qd on
+        // hardware, or the last completed physics-step actuator torque in tests.
+        std::array<float, 12> completed_total_torque{}, requested_total_torque{}, selected_total_torque{};
+        std::array<float, 12> jpos{}, jvel{}, tau{};
+        // Unitree IMU quaternion is WXYZ, rotating body vectors into world.
+        // The Pinocchio adapter explicitly converts storage to XYZW.
+        std::array<float, 4> quat{1,0,0,0};
         std::array<float, 3> rpy, gyro, projected_gravity, acc, cmd;
         std::array<float, 3> torso_pos_est, torso_vel_world_est, torso_vel_body_est;
         std::array<float, 12> jpos_des, jvel_des, kp, kd, tau_ff;

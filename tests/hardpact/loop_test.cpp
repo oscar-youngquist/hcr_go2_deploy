@@ -1,0 +1,85 @@
+#include "hardpact_controller.hpp"
+#include "command_watchdog.hpp"
+#include "linear_kf_observer.hpp"
+#include "fixtures.hpp"
+#include <thread>
+#include <filesystem>
+using namespace unitree::common;
+using namespace hardpact::test;
+int main(int argc,char** argv) try {
+    require(argc==2,"usage: hardpact_loop_test CONFIG");
+    HardPACTController controller(argv[1]);controller.loadParam();controller.loadPolicy();
+    BasicRobotInterface robot;Gamepad gamepad;
+    robot.jpos=controller.stand_pos;robot.jvel.fill(0);robot.gyro.fill(0);robot.torso_vel_body_est.fill(0);
+    robot.completed_total_torque.fill(0);
+    controller.reset(robot,gamepad);
+    std::array<float,12> held{};
+    // Vary joint velocity every substep while demanding held position targets.
+    // Check the physical packet equation independently of reconstructFF itself,
+    // and feed the preceding packet's total back into the next observation.
+    for(int tick=0;tick<12;++tick) {
+        robot.jvel[0]=.1f*tick;
+        controller.GetInput(robot,gamepad);controller.Calculate();
+        if(tick%4==0) held=controller.jpos_des;
+        else require(held==controller.jpos_des,"position target changed between policy timestamps");
+        for(int i=0;i<12;++i) {
+            const double pd=controller.ctrl_kp*(controller.jpos_des[i]-robot.jpos[i])-controller.ctrl_kd*robot.jvel[i];
+            require(std::abs(pd+controller.jtau_des[i]-controller.diagnostics().selected_total[i])<2e-5,"physical packet reconstruction");
+            robot.completed_total_torque[i]=pd+controller.jtau_des[i];
+        }
+    }
+    require(controller.diagnostics().policy_updates==3&&controller.diagnostics().substeps==12,"50/200 Hz scheduling");
+    // Leave a nonzero prior completed torque in robot, then repeat reset on the
+    // same sample. Reset must discard it together with history and prior action.
+    controller.reset(robot,gamepad);controller.GetInput(robot,gamepad);controller.Calculate();auto first=controller.jpos_des;
+    controller.reset(robot,gamepad);controller.GetInput(robot,gamepad);controller.Calculate();
+    require(first==controller.jpos_des,"reset history/issued action/previous torque");
+    // Deterministic clock tests isolate fresh arrivals, old source samples and
+    // old command generations. None requires DDS or wall-clock sleeps.
+    const int64_t now=1'000'000'000;
+    require(commandCanPublish(now,now-1,now-1,now-1,30'000'000,15'000'000),"fresh packet rejected");
+    require(!commandCanPublish(now,now-1,now-16'000'000,now-1,30'000'000,15'000'000),"stalled solver stale command accepted");
+    require(!commandCanPublish(now,now-1,now-1,now-31'000'000,30'000'000,15'000'000),"old source state accepted");
+    require(!commandCanPublish(now,now-31'000'000,now-1,now-1,30'000'000,15'000'000),"stale sensor accepted");
+    require(!freshTimestamp(now,now+1,100),"future timestamp accepted");
+    // Tilted quaternion: body velocity must be inverse-rotated world velocity.
+    LinearKFObserver observer(argv[1],.005,true);
+    const auto config=YAML::LoadFile(argv[1]);
+    auto bundle=(std::filesystem::absolute(argv[1]).parent_path()/config["hardpact_bundle"].as<std::string>()).lexically_normal();
+    hardpact::Dynamics mechanics(bundle.string()+"/go2.urdf");
+    hardpact::Q19 q=hardpact::Q19::Zero();q[6]=1;
+    for(int i=0;i<12;++i) q[i+7]=controller.stand_pos[i];
+    hardpact::Mechanics model;mechanics.compute(q,hardpact::V18::Zero(),model);
+    // With an identity base orientation, analytic body-frame leg geometry and
+    // canonical joint derivatives must agree with the nominal URDF. Central
+    // differences separately detect a Jacobian sign error shared by neither model.
+    for(int leg=0;leg<4;++leg) {
+        Eigen::Vector3f joint=q.segment<3>(7+3*leg).cast<float>(),position;Eigen::Matrix3f J;
+        observer.LegKinematics(joint,leg,position,J);
+        compare("estimator foot frame",position.cast<double>(),model.foot_position_body.segment<3>(3*leg),1e-6,1e-6);
+        compare("estimator joint signs",J.cast<double>(),model.J.block<3,3>(3*leg,6+3*leg),1e-6,1e-6);
+        for(int axis=0;axis<3;++axis) {
+            Eigen::Vector3f shifted=joint,pplus,pminus;Eigen::Matrix3f unused;
+            shifted[axis]+=.001f;observer.LegKinematics(shifted,leg,pplus,unused);
+            shifted[axis]-=.002f;observer.LegKinematics(shifted,leg,pminus,unused);
+            compare("finite difference",((pplus-pminus)/.002f).cast<double>(),J.col(axis).cast<double>(),3e-5,1e-4);
+        }
+    }
+    unitree_go::msg::dds_::LowState_ state{};
+    Eigen::Quaternionf rotation(Eigen::AngleAxisf(.3,Eigen::Vector3f::UnitX())*Eigen::AngleAxisf(.2,Eigen::Vector3f::UnitZ()));
+    state.imu_state().quaternion()={rotation.w(),rotation.x(),rotation.y(),rotation.z()};
+    // A stationary tilted IMU reports R^T*g, not world g. Zero foot trust below
+    // isolates the gravity rotation/integration check; it does not establish
+    // estimator accuracy during slipping or impact-rich locomotion.
+    auto proper_acc=rotation.conjugate()*Eigen::Vector3f(0,0,9.81);
+    for(int i=0;i<3;++i) state.imu_state().accelerometer()[i]=proper_acc[i];
+    for(int i=0;i<12;++i) state.motor_state()[i].q()=controller.stand_pos[i];
+    for(int i=0;i<4;++i) state.foot_force()[i]=0;
+    for(int i=0;i<100;++i) observer.Update(state,now+5'000'000*i);
+    auto world=observer.GetEstimatedVelocityWorld(),body=observer.GetEstimatedVelocityBody();
+    Eigen::Vector3f v(world[0],world[1],world[2]);
+    require(v.norm()<1e-4,"stationary tilted IMU acquires velocity (rotation error)");
+    auto expected=rotation.conjugate()*v;
+    require((expected-Eigen::Vector3f(body[0],body[1],body[2])).norm()<1e-6,"world/body estimator rotation");
+    std::cout<<"PASS scheduling, reconstruction, reset, watchdog, IMU frames\n";return 0;
+} catch(const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}

@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <filesystem>
 #include <iomanip>
@@ -16,18 +17,38 @@ int main(int argc, char **argv)
 {
     const fs::path executable = fs::weakly_canonical(fs::absolute(argv[0]));
     const fs::path package_root = executable.parent_path().parent_path();
-    const fs::path config_file = package_root / "params" / "pact_config.yaml";
+    fs::path config_file = package_root / "params" / "pact_config.yaml";
+    // Support nested build directories without assuming executable depth.
+    if (!fs::exists(config_file)) config_file = fs::path(GO2_SOURCE_ROOT) / "params" / "pact_config.yaml";
+    std::string interface;
+    int dry_steps = 0;
+    // Track presence separately from the step count: --dry-run 0 must reject,
+    // rather than falling through to DDS initialization and live transport.
+    bool dry_requested=false;
+    for(int i=1;i<argc;++i) {
+        const std::string arg=argv[i];
+        if(arg=="--hardpact") config_file=fs::path(GO2_SOURCE_ROOT)/"params"/"hardpact_config.yaml";
+        else if(arg=="--config"&&i+1<argc) config_file=argv[++i];
+        else if(arg=="--dry-run"&&i+1<argc) {dry_requested=true;dry_steps=std::stoi(argv[++i]);}
+        else if(arg=="--help") {
+            std::cout<<"go2_deploy [hardware_interface] [--hardpact] [--config YAML] [--dry-run STEPS]\n";
+            return 0;
+        } else if(arg.rfind("--",0)==0) {std::cerr<<"Unknown option: "<<arg<<'\n';return 1;}
+        else interface=arg;
+    }
     if (!fs::is_regular_file(config_file))
     {
         std::cerr << "PACT config file not found: " << config_file << std::endl;
         return 1;
     }
 
-    const bool real_robot = argc >= 2;
-    if (real_robot)
-        ChannelFactory::Instance()->Init(0, argv[1]);
-    else
-        ChannelFactory::Instance()->Init(1, "lo");
+    const bool real_robot = !interface.empty();
+    if(dry_requested&&dry_steps<=0) {std::cerr<<"--dry-run steps must be positive\n";return 1;}
+    // Dry run never initializes a DDS channel, regardless of interface args.
+    if(!dry_requested) {
+        if (real_robot) ChannelFactory::Instance()->Init(0, interface);
+        else ChannelFactory::Instance()->Init(1, "lo");
+    }
 
     const auto now = std::chrono::system_clock::now();
     const auto time = std::chrono::system_clock::to_time_t(now);
@@ -39,7 +60,23 @@ int main(int argc, char **argv)
     try
     {
         HardwareBridge hardware_bridge(config_file.string(), log_folder / "log.csv", real_robot);
-        hardware_bridge.run();
+        if(dry_steps) {
+            hardware_bridge.initializeDryRun();
+            // Constant upright mock sample, including stationary proper IMU
+            // acceleration. This checks native execution and packet finiteness;
+            // it is not a plant simulation or a real-time scheduling test.
+            unitree_go::msg::dds_::LowState_ state{};
+            state.imu_state().quaternion()[0]=1;
+            state.imu_state().accelerometer()[2]=9.81;
+            for(int leg=0;leg<4;++leg) state.foot_force()[leg]=35;
+            for(int j=0;j<12;++j) state.motor_state()[j].q()=hardware_bridge.controller().stand_pos[j];
+            for(int step=0;step<dry_steps;++step) {
+                auto command=hardware_bridge.dryRunStep(state,{0,0,0},step==0);
+                for(int j=0;j<12;++j)
+                    if(!std::isfinite(command.motor_cmd()[j].tau())) throw std::runtime_error("Nonfinite dry-run packet");
+            }
+            std::cout<<"Dry run completed "<<dry_steps<<" mocked hardware snapshots; no DDS transport initialized.\n";
+        } else hardware_bridge.run();
     }
     catch (const std::exception &error)
     {
