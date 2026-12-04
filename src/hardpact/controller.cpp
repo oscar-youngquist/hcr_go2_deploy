@@ -47,8 +47,18 @@ void HardPACTController::loadParam() {
     if(path.is_relative()) path=std::filesystem::absolute(t.config).parent_path()/path;
     t.bundle=path.lexically_normal().string();
     // Settings verifies the pinned bundle before constructing nominal rigid
-    // body dynamics. Application YAML must not replace its QP math defaults.
+    // body dynamics. Only the explicitly configurable height reference below
+    // overrides an export default; QP weights/scales/limits remain pinned.
     t.settings=std::make_unique<hardpact::Settings>(t.bundle);
+    if(cfg["hardpact_height_target"]) {
+        const double height=cfg["hardpact_height_target"].as<double>();
+        if(!std::isfinite(height)||height<=0)
+            throw std::runtime_error("hardpact_height_target must be finite and positive (meters)");
+        // Desired terrain-relative torso height, not the learned current-height
+        // input. Both primary and recovery use this shared objective reference.
+        // Read once at startup; omission retains the verified bundle's default.
+        t.settings->height_target=height;
+    }
     t.dynamics=std::make_unique<hardpact::Dynamics>(t.bundle+"/go2.urdf");
     dt=hardpact::substep;
     if(std::abs(cfg["dt"].as<double>()-hardpact::substep)>1e-8) throw std::runtime_error("HardPACT requires a 5 ms bridge period");
@@ -79,7 +89,7 @@ void HardPACTController::prepareControlThread() {
     // lazy parallel initialization, causing repeated, expensive multithreaded
     // inference. Apply the configured one-thread limit on the actual owner.
     // This hook runs BEFORE the bridge enables publication, not as an exempt
-    // first control update. Every subsequent live update keeps its 5 ms budget.
+    // first control update. Subsequent updates use the configured time budget.
     at::init_num_threads();
     for(int i=0;i<8;++i) DummyCalculate();
 }
@@ -131,6 +141,7 @@ void HardPACTController::GetInput(BasicRobotInterface& robot,Gamepad& pad) {
 void HardPACTController::Calculate() {
     torch::InferenceMode guard;auto& t=*impl_;const auto start=Clock::now();
     t.diag.inference_us=0;
+    t.diag.deadline_nominal=false;
     // Run observation/history, actor, explicit state, GRF and wrench together
     // every fourth substep. Targets and nominal FF remain held in between;
     // PD, dynamics, QP and FF reconstruction below always use the new state.
@@ -205,6 +216,23 @@ void HardPACTController::Calculate() {
     const hardpact::V12 ff=hardpact::reconstructFF(t.diag.selected_total,pd,hardpact::V12::Ones());
     for(int i=0;i<12;++i) {jpos_des[i]=t.target[i];jvel_des[i]=0;jtau_des[i]=ff[i];}
     ++t.diag.substeps;t.diag.total_us=micros(start);
+}
+bool HardPACTController::useNominalFallback() {
+    auto& t=*impl_;const auto& in=t.input;
+    if(!t.have_prediction||!in.nominal.allFinite()) return false;
+    // Keep the actor's held position target. Remove the QP correction entirely:
+    // total = actuator-bounded (physical PD + nominal actor FF), evaluated at
+    // the same sensor snapshot as this update. Reconstruct wire FF once; do not
+    // reuse the corrected FF, accumulate corrections, or advance neural history.
+    const hardpact::V12 pd=in.kp.cwiseProduct(t.target-in.q)-in.kd.cwiseProduct(in.qd);
+    const hardpact::V12 ff=in.nominal-pd;
+    if(!ff.allFinite()) return false;
+    std::array<float,12> wire{};
+    for(int i=0;i<12;++i) {wire[i]=ff[i];if(!std::isfinite(wire[i])) return false;}
+    jtau_des=wire;t.diag.selected_total=in.nominal;t.diag.deadline_nominal=true;
+    // Preserve candidate QP diagnostics/timing for inspection. Their certificate
+    // does not describe the nominal command selected here.
+    return true;
 }
 std::vector<float> HardPACTController::GetLog() {return {float(impl_->diag.result.stage),float(impl_->diag.result.residual),float(impl_->diag.total_us)};}
 const HardPACTController::Diagnostics& HardPACTController::diagnostics() const {return impl_->diag;}

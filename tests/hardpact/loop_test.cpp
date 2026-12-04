@@ -4,6 +4,8 @@
 #include "fixtures.hpp"
 #include <thread>
 #include <filesystem>
+#include <chrono>
+#include <limits>
 using namespace unitree::common;
 using namespace hardpact::test;
 int main(int argc,char** argv) try {
@@ -81,5 +83,34 @@ int main(int argc,char** argv) try {
     require(v.norm()<1e-4,"stationary tilted IMU acquires velocity (rotation error)");
     auto expected=rotation.conjugate()*v;
     require((expected-Eigen::Vector3f(body[0],body[1],body[2])).norm()<1e-6,"world/body estimator rotation");
-    std::cout<<"PASS scheduling, reconstruction, reset, watchdog, IMU frames\n";return 0;
+    // Exercise the actual YAML -> controller -> QP path without editing the
+    // checksummed handoff. Relative model paths must resolve from this temp YAML.
+    struct TemporaryConfig {
+        std::filesystem::path path=std::filesystem::temp_directory_path()/
+            ("hardpact-height-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".yaml");
+        ~TemporaryConfig() {std::error_code error;std::filesystem::remove(path,error);}
+    } temporary;
+    auto cfg=YAML::Clone(config);cfg["hardpact_bundle"]=bundle.string();
+    auto write_config=[&] {std::ofstream file(temporary.path);file<<cfg;require(bool(file),"write temporary height config");};
+    robot.jvel.fill(0);robot.completed_total_torque.fill(0);
+    controller.reset(robot,gamepad);controller.GetInput(robot,gamepad);controller.Calculate();
+    const auto baseline=controller.diagnostics();
+    auto evaluate=[&] {
+        write_config();HardPACTController other(temporary.path.string());other.loadParam();other.loadPolicy();
+        other.reset(robot,gamepad);other.GetInput(robot,gamepad);other.Calculate();return other.diagnostics();
+    };
+    cfg.remove("hardpact_height_target");const auto omitted=evaluate();
+    require((baseline.selected_total-omitted.selected_total).norm()<1e-8&&
+        std::abs(baseline.result.objective-omitted.result.objective)<1e-8,"height default differs from bundle fallback");
+    cfg["hardpact_height_target"]=.34;const auto changed=evaluate();
+    require((baseline.requested_total-changed.requested_total).norm()<1e-8,"height target changed neural nominal action");
+    require(baseline.result.stage!=2&&changed.result.stage!=2,"height test requires accepted QP candidates");
+    require(std::abs(baseline.result.objective-changed.result.objective)>1e-8,"height YAML override did not reach QP objective");
+    for(double invalid:{0.,-.1,std::numeric_limits<double>::quiet_NaN(),std::numeric_limits<double>::infinity()}) {
+        cfg["hardpact_height_target"]=invalid;write_config();bool rejected=false;
+        try {HardPACTController other(temporary.path.string());other.loadParam();}
+        catch(const std::exception&) {rejected=true;}
+        require(rejected,"invalid height target accepted");
+    }
+    std::cout<<"PASS scheduling, reconstruction, reset, watchdog, IMU frames, YAML height objective/default/validation\n";return 0;
 } catch(const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}

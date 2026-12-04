@@ -5,6 +5,10 @@ controller: hardpact
 hardpact_bundle: ../models/nov29_14000_handoff
 # False selects the nominal baseline through the same inference/mechanics path.
 hardpact_qp_enabled: true
+# QP desired terrain-relative torso height [m], loaded at controller startup.
+# 0.38 matches the pinned export; omission also uses the export default.
+# This is a soft objective reference, not a guaranteed height or stand-pose change.
+hardpact_height_target: 0.38
 # Fresh-state control period; the controller runs exported inference every four
 # substeps (20 ms). This is also the QP constraint horizon, not its velocity-
 # tracking objective horizon (20 ms), which is pinned separately in the contract.
@@ -14,12 +18,16 @@ command_limit_max_abs: [1.0, 0.5, 1.0]
 # Independent host monotonic-clock checks: newest sensor/source sample age,
 # then completed-command age. A stalled solver cannot renew a held command by
 # receiving fresh sensor packets or repeatedly publishing its old packet.
-lowstate_timeout_ms: 30
-command_timeout_ms: 15
-# Finish after the 5 ms deadline: discard result and latch DAMPING.
-command_deadline_ms: 5
+lowstate_timeout_ms: 100
+command_timeout_ms: 50
+# Soft completion deadline: allow desktop jitter beyond the 5 ms loop period.
+command_deadline_ms: 10
+# A completed 10-50 ms CTRL update uses bounded nominal policy torque, with
+# unchanged position targets/gains. Invalid/stale data, a prior watchdog fault
+# or completion beyond command_timeout_ms still selects damping.
+hardpact_nominal_on_deadline: true
 # Hardware-available body velocity comes from IMU/joint/foot-force estimation.
-# QP height/contact remain the learned export outputs. estimator_dt initializes
+# QP current-height/contact estimates remain learned outputs. estimator_dt initializes
 # the filter; the audited path then integrates each distinct sensor timestamp.
 use_kalman_filter: true
 estimator_dt: 0.005

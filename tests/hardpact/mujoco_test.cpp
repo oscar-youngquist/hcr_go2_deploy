@@ -17,6 +17,16 @@
 #include <thread>
 using namespace hardpact::test;
 using Packet=unitree_go::msg::dds_::LowCmd_;
+// Deterministic completed-late injection for plant tests, without sleeping in
+// production or adding a runtime fault switch. Only this synchronous test owns
+// the bridge. The simulated start time is just beyond its configured deadline.
+struct HardwareBridgeTestAccess {
+    static Packet forceLate(HardwareBridge& bridge) {
+        const auto now=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        bridge.CommitControl(now-bridge.command_deadline_ns-1'000'000);
+        return bridge.cmd;
+    }
+};
 
 // All statistics are accumulated outside the timed bridge call. RMS/peaks of
 // executed torque use EVERY 1 ms actuator sample, not selected 5 ms QP torque.
@@ -44,7 +54,7 @@ int main(int argc,char** argv) try {
     std::array<float,3> fixed{argc>4?std::stof(argv[4]):0,0,0},range{1,.5,1};
     const bool qp=argc>5?std::stoi(argv[5]):true;
     const double push=argc>6?std::stod(argv[6]):0;
-    bool random=false,visual_startup=false,control_thread=false;unsigned seed=0;double hold=3;std::string prefix;
+    bool random=false,visual_startup=false,control_thread=false;unsigned seed=0;double hold=3;std::string prefix;int force_deadline_every=0;
     for(int i=7;i<argc;++i) {
         std::string arg=argv[i];
         if(arg=="--random"&&i+1<argc) {random=true;seed=std::stoul(argv[++i]);}
@@ -55,6 +65,9 @@ int main(int argc,char** argv) try {
         } else if(arg=="--csv"&&i+1<argc) prefix=argv[++i];
         else if(arg=="--visual-startup") visual_startup=true;
         else if(arg=="--control-thread") control_thread=true;
+        else if(arg=="--force-deadline-every"&&i+1<argc) {
+            force_deadline_every=std::stoi(argv[++i]);require(force_deadline_every>0,"deadline injection interval must be positive");
+        }
         else throw std::runtime_error("Unknown/incomplete option: "+arg);
     }
     require(std::isfinite(seconds)&&seconds>0&&seconds<=600&&std::isfinite(push)&&std::abs(push)<=100,"bounded test duration/disturbance");
@@ -122,7 +135,7 @@ int main(int argc,char** argv) try {
         auto parent=std::filesystem::path(prefix).parent_path();if(!parent.empty()) std::filesystem::create_directories(parent);
         csv.open(prefix+".csv");torque_csv.open(prefix+".torque.csv");require(bool(csv)&&bool(torque_csv),"cannot open telemetry");
         csv<<std::setprecision(10);torque_csv<<std::setprecision(10);
-        csv<<"time,cmd_vx,cmd_vy,cmd_wz,true_vx,true_vy,true_wz,est_vx,est_vy,est_wz,z,tilt,stage,residual,objective,gap,iterations,inference_us,dynamics_us,assembly_us,primary_us,recovery_us,controller_us,bridge_us,deadline_misses";
+        csv<<"time,cmd_vx,cmd_vy,cmd_wz,true_vx,true_vy,true_wz,est_vx,est_vy,est_wz,z,tilt,stage,residual,objective,gap,iterations,inference_us,dynamics_us,assembly_us,primary_us,recovery_us,controller_us,bridge_us,deadline_misses,deadline_nominal";
         for(const char* kind:{"requested","selected","packet_total"}) for(const char* joint:hardpact::joints) csv<<','<<kind<<'_'<<joint;
         for(const char* kind:{"q","qd"}) for(const char* joint:hardpact::joints) csv<<','<<kind<<'_'<<joint;
         csv<<'\n';torque_csv<<"time";for(const char* joint:hardpact::joints) torque_csv<<','<<joint;torque_csv<<'\n';
@@ -139,7 +152,7 @@ int main(int argc,char** argv) try {
     std::array<float,12> previous_total{};std::array<float,3> command=fixed;
     std::mt19937 rng(seed);std::string failure="none";
     std::cout<<std::setprecision(10)<<"scenario seconds="<<seconds<<" qp="<<qp<<" random="<<random<<" seed="<<seed<<" hold="<<hold
-        <<" range="<<range[0]<<','<<range[1]<<','<<range[2]<<" control_thread="<<control_thread<<" scene="<<argv[2]<<'\n';
+        <<" range="<<range[0]<<','<<range[1]<<','<<range[2]<<" control_thread="<<control_thread<<" force_deadline_every="<<force_deadline_every<<" scene="<<argv[2]<<'\n';
     auto rollout=[&] {
     for(int step=0;step<int(std::round(seconds/.005));++step) {
         const double time=step*.005;
@@ -171,7 +184,10 @@ int main(int argc,char** argv) try {
         // are body aligned. Track body wz, not Euler heading derivative.
         const std::array<double,3> actual{velocity[0],velocity[1],data->qvel[5]};
         auto started=std::chrono::steady_clock::now();
-        try {packet=bridge.dryRunStep(state,command,step==0,base_epoch+step*5'000'000,&previous_total);}
+        try {
+            packet=bridge.dryRunStep(state,command,step==0,base_epoch+step*5'000'000,&previous_total);
+            if(force_deadline_every&&step%force_deadline_every==0) packet=HardwareBridgeTestAccess::forceLate(bridge);
+        }
         catch(const std::exception& e) {failure="controller_exception";std::cout<<"exception time="<<time<<" message="<<e.what()<<'\n';break;}
         double bridge_us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-started).count();
         samples["bridge_complete"].push_back(bridge_us);
@@ -205,15 +221,15 @@ int main(int argc,char** argv) try {
             csv<<','<<robot.torso_vel_body_est[0]<<','<<robot.torso_vel_body_est[1]<<','<<robot.gyro[2]<<','<<data->qpos[2]<<','<<tilt
                 <<','<<diag.result.stage<<','<<diag.result.residual<<','<<diag.result.objective<<','<<diag.result.gap<<','<<diag.result.iterations
                 <<','<<diag.inference_us<<','<<diag.dynamics_us<<','<<diag.assembly_us<<','<<diag.result.primary_us<<','<<diag.result.recovery_us
-                <<','<<diag.total_us<<','<<bridge_us<<','<<bridge.deadlineMisses();
+                <<','<<diag.total_us<<','<<bridge_us<<','<<bridge.deadlineMisses()<<','<<diag.deadline_nominal;
             for(auto v:robot.requested_total_torque) csv<<','<<v;for(auto v:robot.selected_total_torque) csv<<','<<v;for(auto v:physical) csv<<','<<v;
             for(int j=0;j<12;++j) csv<<','<<data->qpos[joint_q[j]];
             for(int j=0;j<12;++j) csv<<','<<data->qvel[joint_v[j]];
             csv<<'\n';
         }
-        // A late solve is a test failure even if its damping would stay upright.
-        // Preserve that first failure; never reset/re-enter control automatically.
-        if(bridge.deadlineMisses()) {failure="deadline";break;}
+        // Report handled nominal overruns and continue. An unhandled completion
+        // fault still fails the test; never reset/re-enter control automatically.
+        if(bridge.deadlineMisses()>bridge.nominalDeadlineFallbacks()) {failure="deadline";break;}
         if(max_reconstruction_error>1e-3) {failure="torque_reconstruction";break;}
         transport.receive(packet);
         for(int sub=0;sub<5;++sub) {
@@ -265,7 +281,7 @@ int main(int argc,char** argv) try {
     } else rollout();
     std::cout<<"mujoco qp="<<qp<<" requested_s="<<seconds<<" completed_s="<<physics_samples*.001<<" control_samples="<<samples["bridge_complete"].size()
         <<" min_height="<<min_height<<" max_tilt_rad="<<max_tilt<<" displacement_x="<<data->qpos[0]-initial_x<<" displacement_y="<<data->qpos[1]-initial_y
-        <<" stages="<<stages[0]<<','<<stages[1]<<','<<stages[2]<<" deadline_misses="<<bridge.deadlineMisses()<<" failure="<<failure<<'\n';
+        <<" stages="<<stages[0]<<','<<stages[1]<<','<<stages[2]<<" deadline_misses="<<bridge.deadlineMisses()<<" nominal_fallbacks="<<bridge.nominalDeadlineFallbacks()<<" failure="<<failure<<'\n';
     const char* axes[]={"vx","vy","wz"};
     for(int a=0;a<3;++a) {
         tracking[a].print(std::string("tracking_all_")+axes[a]);settled[a].print(std::string("tracking_settled_")+axes[a]);

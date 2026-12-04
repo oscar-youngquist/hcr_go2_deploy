@@ -18,6 +18,9 @@ public:
     void GetInput(BasicRobotInterface&, Gamepad&) override;
     void DummyCalculate() override;
     void Calculate() override;
+    // Replace only this completed update's QP correction with bounded nominal
+    // torque. The bridge checks age/deadline eligibility before calling this.
+    bool useNominalFallback();
     std::vector<float> GetLog() override;
     // Last completed controller update; the QP result describes the projected
     // candidate BEFORE execution caps. requested_total is nominal PD+FF before
@@ -29,6 +32,7 @@ public:
         hardpact::V12 requested_total, selected_total;
         double inference_us=0,dynamics_us=0,assembly_us=0,total_us=0;
         uint64_t policy_updates=0,substeps=0;
+        bool deadline_nominal=false;
     };
     // Synchronous control/test-thread access only; this reference is not a
     // synchronized snapshot for concurrent readers such as a DDS callback.

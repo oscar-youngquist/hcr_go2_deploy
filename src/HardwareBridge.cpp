@@ -85,10 +85,11 @@ HardwareBridge::HardwareBridge(const std::string &config_file_path,
     };
     lowstate_timeout_ns=milliseconds("lowstate_timeout_ms",100);
     command_timeout_ns=milliseconds("command_timeout_ms",100);
-    // Command age is checked by the independent publisher. The 5 ms compute
-    // deadline also rejects a result that finishes late, even if sensors remain
-    // fresh. Preserve the legacy controller's timing unless HardPACT is chosen.
+    // The configured completion deadline discards a late QP correction;
+    // optional nominal fallback is bounded by command/source freshness below.
+    // Preserve the legacy controller's timing unless HardPACT is chosen.
     command_deadline_ns=hardpact_mode?milliseconds("command_deadline_ms",5):0;
+    nominal_on_deadline=hardpact_mode&&cfg["hardpact_nominal_on_deadline"]&&cfg["hardpact_nominal_on_deadline"].as<bool>();
     log_flush_count=cfg["log_flush_count"]?cfg["log_flush_count"].as<size_t>():500;
     double log_dt=cfg["log_loop_dt"]?cfg["log_loop_dt"].as<double>():.05;
     if(!log_flush_count||!std::isfinite(log_dt)||log_dt<=0) throw std::runtime_error("Invalid logging interval/count");
@@ -265,7 +266,7 @@ void HardwareBridge::LowCmdWriteHandler()
     std::lock_guard<std::mutex> lock(cmd_mutex);
     // Runs even if inference or a QP stalls. Check and replace the packet
     // under the same lock as publication, including recomputing damping CRC.
-    GuardCommand(SteadyTimeNs());
+    GuardLatestCommand();
     const bool succeeded = lowcmd_publisher->Write(cmd);
     lowcmd_attempt_count.fetch_add(1, std::memory_order_relaxed);
     if (succeeded) lowcmd_success_count.fetch_add(1, std::memory_order_relaxed);
@@ -305,9 +306,24 @@ void HardwareBridge::PrintStatus()
               << " motor0_kp=" << desired_motor0_kp.load(std::memory_order_relaxed)
               << " watchdog=" << (watchdog_active.load(std::memory_order_relaxed) ? "ACTIVE" : "ok")
               << " deadline_misses=" << deadline_misses.load()
+              << " nominal_fallbacks=" << nominal_deadline_fallbacks.load()
               << " button_events:" << button_text.str()
               << std::endl;
     ReportDeadline();
+    ReportWatchdog();
+}
+
+void HardwareBridge::ReportWatchdog()
+{
+    WatchdogRecord fault;
+    {std::lock_guard<std::mutex> lock(cmd_mutex);fault=last_watchdog;}
+    if(fault.count==reported_watchdog_count) return;
+    reported_watchdog_count=fault.count;
+    std::cout<<"[watchdog] count="<<fault.count<<" failed_checks="
+        <<((fault.reasons&1)?"sensor ":"")<<((fault.reasons&2)?"source ":"")
+        <<((fault.reasons&4)?"command ":"")
+        <<"sensor_age_ms="<<fault.sensor_ms<<" source_age_ms="<<fault.source_ms
+        <<" command_age_ms="<<fault.command_ms<<" action=DAMPING"<<std::endl;
 }
 
 void HardwareBridge::ReportDeadline()
@@ -323,7 +339,7 @@ void HardwareBridge::ReportDeadline()
         <<" elapsed_us="<<fault.elapsed_us<<" budget_us="<<command_deadline_ns/1000
         <<" inference_us="<<fault.inference_us<<" dynamics_us="<<fault.dynamics_us
         <<" assembly_us="<<fault.assembly_us<<" primary_us="<<fault.primary_us
-        <<" recovery_us="<<fault.recovery_us<<" action=DAMPING"<<std::endl;
+        <<" recovery_us="<<fault.recovery_us<<" action="<<(fault.nominal?"NOMINAL":"DAMPING")<<std::endl;
 }
 
 void HardwareBridge::StartSendCmd()
@@ -606,6 +622,7 @@ void HardwareBridge::LogCurrentRobotInterface()
         // damping these are not certificates for the packet now being issued.
         entry.hardpact_diagnostics={double(d.result.stage),d.result.residual,d.result.objective,d.result.gap,
             d.inference_us,d.dynamics_us,d.assembly_us,d.result.primary_us,d.result.recovery_us,d.total_us};
+        entry.deadline_nominal=state_machine.state==STATES::CTRL&&d.deadline_nominal;
     }
 #endif
     {
@@ -650,7 +667,7 @@ void HardwareBridge::WriteLogHeader()
         AppendArrayHeaders<12>(log_file,"requested_total_torque");
         AppendArrayHeaders<12>(log_file,"selected_total_torque");
         AppendArrayHeaders<12>(log_file,"completed_total_torque");
-        log_file<<",sensor_time_ns,completed_torque_time_ns,qp_stage,normalized_residual,objective,gap,inference_us,dynamics_us,assembly_us,primary_us,recovery_us,controller_us";
+        log_file<<",sensor_time_ns,completed_torque_time_ns,qp_stage,normalized_residual,objective,gap,inference_us,dynamics_us,assembly_us,primary_us,recovery_us,controller_us,deadline_nominal";
     }
     log_file << '\n';
 }
@@ -677,6 +694,7 @@ void HardwareBridge::WriteBufferedLogEntries(const std::vector<RobotLogEntry> &e
             AppendArrayValues(log_file,robot.completed_total_torque);
             log_file<<','<<robot.sensor_time_ns<<','<<robot.completed_torque_time_ns;
             for(double v:entry.hardpact_diagnostics) log_file<<','<<v;
+            log_file<<','<<entry.deadline_nominal;
         }
         log_file << '\n';
     }
@@ -722,10 +740,31 @@ void HardwareBridge::CommitControl(int64_t started)
 {
     std::lock_guard<std::mutex> lock(cmd_mutex);
     // Waiting behind publication also consumes this update's budget.
+    const auto sensor=last_lowstate_time_ns.load(std::memory_order_acquire);
     const auto now=SteadyTimeNs();
-    if((command_deadline_ns>0 && now-started>command_deadline_ns) || command_fault.load()) {
-        if(command_deadline_ns>0 && now-started>command_deadline_ns) {
+    const bool late=command_deadline_ns>0&&now-started>command_deadline_ns;
+    const bool faulted=command_fault.load();
+    bool nominal=false;
+#ifdef HARDPACT_ENABLED
+    // Only a completed update can supply a nominal action. Do not revive a
+    // publisher watchdog fault or renew an arbitrarily old computation. Source
+    // age is checked independently from arrivals of newer sensor packets.
+    if(late&&!faulted&&nominal_on_deadline&&state_machine.state==STATES::CTRL&&
+       now-started<=command_timeout_ns&&freshTimestamp(now,sensor,lowstate_timeout_ns)&&
+       freshTimestamp(now,robot_interface.sensor_time_ns,lowstate_timeout_ns)) {
+        auto* hard=static_cast<HardPACTController*>(ctrl);
+        nominal=hard->useNominalFallback();
+        if(nominal) {
+            robot_interface.tau_ff=ctrl->jtau_des;
+            for(int i=0;i<12;++i) robot_interface.selected_total_torque[i]=hard->diagnostics().selected_total[i];
+            ++nominal_deadline_fallbacks;
+        }
+    }
+#endif
+    if(late || faulted) {
+        if(late) {
             DeadlineRecord fault;fault.count=++deadline_misses;
+            fault.nominal=nominal;
             fault.state=static_cast<unsigned int>(state_machine.state);fault.elapsed_us=(now-started)/1000.;
 #ifdef HARDPACT_ENABLED
             if(hardpact_mode&&state_machine.state==STATES::CTRL) {
@@ -736,11 +775,10 @@ void HardwareBridge::CommitControl(int64_t started)
 #endif
             {std::lock_guard<std::mutex> lock(deadline_mutex);last_deadline=fault;}
         }
-        state_machine.Stop(); Damping();
+        if(!nominal) {state_machine.Stop(); Damping();}
         // A late solve cannot overwrite the publisher's watchdog damping.
     }
-    // Commit a fresh damping generation if the update was late or faulted.
-    // Never stamp a late QP result as a new valid control command.
+    // Commit nominal or damping for a late update, never its late QP result.
     SetCmd();
 }
 // Exercise the same parameter, priming and state-machine code with no DDS
@@ -756,10 +794,15 @@ unitree_go::msg::dds_::LowCmd_ HardwareBridge::dryRunStep(
     const auto started=SteadyTimeNs();
     last_lowstate_time_ns.store(started);
     ProcessSnapshot(sample,sensor_timestamp>0?sensor_timestamp:started);
+    // A simulation may inject its own integration clock into ProcessSnapshot.
+    // Freshness/command leases must still use host arrival time, as live DDS
+    // does; otherwise a faster-than-real-time rollout looks like future data
+    // and incorrectly rejects an otherwise eligible nominal deadline fallback.
+    if(robot_interface.sensor_time_ns!=0) robot_interface.sensor_time_ns=started;
     // Only the mock/simulator supplies completed actuator torque explicitly.
     // The real hardware path uses the approximation in ProcessSnapshot. Sensor
-    // timestamps may follow simulated time here; deadline measurement above and
-    // in CommitControl always uses elapsed host steady-clock time.
+    // integration/completed-substep timestamps may follow simulated time here;
+    // command freshness and completion budgets use host steady-clock time.
     if(completed_total) robot_interface.completed_total_torque=*completed_total;
     gamepad.ly=command[0];gamepad.lx=-command[1];gamepad.rx=-command[2];
     if(enter_control) {state_machine.Ctrl();CtrlCallback();}
@@ -773,13 +816,31 @@ unitree_go::msg::dds_::LowCmd_ HardwareBridge::dryRunStep(
 
 // Caller holds cmd_mutex. Latch the fault so an in-flight solve cannot overwrite
 // damping; the control thread, not this publisher callback, performs Stop().
-void HardwareBridge::GuardCommand(int64_t now)
+void HardwareBridge::GuardLatestCommand()
 {
-    if (!commandCanPublish(now,last_lowstate_time_ns.load(std::memory_order_acquire),
-                           last_command_time_ns,command_source_time_ns,
-                           lowstate_timeout_ns,command_timeout_ns) || command_fault.load())
+    // Caller holds cmd_mutex, stabilizing production/source timestamps. DDS
+    // may still update the sensor atomic. Read it BEFORE sampling the clock:
+    // reading now first can classify a packet arriving between the two reads
+    // as a future timestamp and spuriously latch damping. Later arrivals are
+    // handled on the next publication; genuine future/stale stamps still fail.
+    const auto sensor=last_lowstate_time_ns.load(std::memory_order_acquire);
+    const auto now=SteadyTimeNs();
+    GuardCommand(now,sensor);
+}
+void HardwareBridge::GuardCommand(int64_t now,int64_t sensor)
+{
+    unsigned reasons=0;
+    if(!freshTimestamp(now,sensor,lowstate_timeout_ns)) reasons|=1;
+    if(!freshTimestamp(now,command_source_time_ns,lowstate_timeout_ns)) reasons|=2;
+    if(!freshTimestamp(now,last_command_time_ns,command_timeout_ns)) reasons|=4;
+    if (reasons || command_fault.load())
     {
-        command_fault.store(true);
+        if(!command_fault.exchange(true)&&reasons) {
+            ++last_watchdog.count;last_watchdog.reasons=reasons;
+            last_watchdog.sensor_ms=(now-sensor)/1e6;
+            last_watchdog.source_ms=(now-command_source_time_ns)/1e6;
+            last_watchdog.command_ms=(now-last_command_time_ns)/1e6;
+        }
         ApplyDampingCommand();
         watchdog_active.store(true, std::memory_order_relaxed);
     }
@@ -789,6 +850,6 @@ void HardwareBridge::GuardCommand(int64_t now)
 unitree_go::msg::dds_::LowCmd_ HardwareBridge::dryRunWatchdog(int64_t now)
 {
     std::lock_guard<std::mutex> lock(cmd_mutex);
-    GuardCommand(now);
+    GuardCommand(now,last_lowstate_time_ns.load(std::memory_order_acquire));
     return cmd;
 }

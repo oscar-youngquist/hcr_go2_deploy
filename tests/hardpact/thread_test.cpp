@@ -17,6 +17,9 @@ struct HardwareBridgeTestAccess {
     static unsigned state(const HardwareBridge& b) {return b.reported_state.load();}
     static uint64_t iterations(const HardwareBridge& b) {return b.control_iteration;}
     static void report(HardwareBridge& b) {b.ReportDeadline();}
+    static void publish(HardwareBridge& b) {
+        std::lock_guard<std::mutex> lock(b.cmd_mutex);b.GuardLatestCommand();
+    }
 };
 
 int main(int argc,char** argv) try {
@@ -46,8 +49,7 @@ int main(int argc,char** argv) try {
         std::memcpy(sample.wireless_remote().data(),remote.buff,sizeof(remote.buff));
         HardwareBridgeTestAccess::receive(bridge,sample);
         // Exercise the same publisher watchdog without sending a DDS packet.
-        const auto now=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        bridge.dryRunWatchdog(now);
+        HardwareBridgeTestAccess::publish(bridge);
         const auto state=HardwareBridgeTestAccess::state(bridge);
         if((t>1.5&&t<4.1)||(t>5.9&&t<7.9)) {
             if(state==static_cast<unsigned>(STATES::CTRL)) ++ctrl_samples;
@@ -63,10 +65,10 @@ int main(int argc,char** argv) try {
     const auto& diag=dynamic_cast<const HardPACTController&>(bridge.controller()).diagnostics();
     std::cout<<"recurrent control: iterations="<<HardwareBridgeTestAccess::iterations(bridge)
         <<" ctrl_samples="<<ctrl_samples<<" unexpected_damping="<<unexpected_damping
-        <<" deadline_misses="<<bridge.deadlineMisses()<<" final_policy_updates="<<diag.policy_updates<<'\n';
+        <<" deadline_misses="<<bridge.deadlineMisses()<<" nominal_fallbacks="<<bridge.nominalDeadlineFallbacks()<<" final_policy_updates="<<diag.policy_updates<<'\n';
     require(stand_seen&&stop_seen,"gamepad stand/STOP transitions missing");
     require(ctrl_samples>2000&&unexpected_damping==0,"control entry did not remain active");
-    require(bridge.deadlineMisses()==0,"recurrent control deadline miss");
+    require(bridge.deadlineMisses()==bridge.nominalDeadlineFallbacks(),"unhandled recurrent control deadline miss");
     require(diag.policy_updates>=90,"second control entry did not run the policy");
     std::cout<<"PASS main-thread load, worker preparation, repeated CTRL entry and STOP; no DDS initialized\n";
     return 0;

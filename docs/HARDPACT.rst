@@ -57,7 +57,8 @@ Without that option the harness starts already positioned for standing and
 does not validate the operator's startup waiting periods. ``--control-thread``
 loads on main but prepares and runs the rollout on a separate worker, catching
 thread-local runtime initialization differences. It stops on a
-fall and returns failure on a deadline miss; it does not hide watchdog damping.
+fall and returns failure on an unhandled deadline stop. Handled nominal
+overruns are counted and logged separately; it does not hide watchdog damping.
 Timing output includes inference, mechanics, assembly, primary, recovery,
 controller and bridge p50/p95/p99/max. Bridge timing includes the estimator.
 
@@ -102,6 +103,20 @@ surrogate; it is not a deployed controller input or runtime dependency. Both
 bundles use the same native controller and full-substep execution. Always reset
 rollout/solver state when changing checkpoints; these commands load at startup.
 
+QP height reference
+-------------------
+
+Set ``hardpact_height_target: 0.38`` in the selected deployment YAML to choose
+the QP's desired terrain-relative torso height in meters. It is read at startup;
+restart the controller after editing it. Both shipped configs retain 0.38 m,
+matching the verified export, and omitting the key uses the bundle default.
+Values must be finite and positive. This explicit override changes the height
+reference in both primary/recovery objectives; it does not change the learned
+current-height estimate, neural inputs, stand joint targets, height gains or
+other QP settings. It is a soft objective, so achieved height can differ from
+the target. QP-off does not use this objective. The bundled JSON/checksums stay
+unchanged; nondefault targets depart from the pinned reference configuration.
+
 Longer flat-ground verification
 -------------------------------
 
@@ -145,8 +160,9 @@ QP buffers and both solver instances. Once per four 5 ms substeps, the exported
 reset, oldest first, includes the current RAW observation, and advances once
 per policy update. Only the current observation is clipped. Previous issued
 clipped actor action is separate from reconstructed FF. The fixed 20 ms cadence
-assumes successful 5 ms callbacks; late callbacks stop control, not catch up
-with a burst of policy updates.
+assumes 5 ms callbacks. The relaxed completion/freshness profile below permits
+jitter; late callbacks can delay this cadence. No extra neural history updates
+are inserted to compensate for a slow callback.
 
 Policy loading/initial priming on main is followed by ``prepareControlThread``
 on the actual recurrent worker. LibTorch's OpenMP/MKL settings are thread-local:
@@ -170,20 +186,47 @@ The DDS state callback copies only LowState under a short mutex. The control
 thread copies one timestamped state and owns robot_interface. Publication takes
 a short command mutex, independent of inference/dynamics/solver work. Each
 command stores production and source-state timestamps. The writer independently
-checks sensor age and command age. HardPACT rejects a completed result after
-5 ms and latches the state machine into damping; commands older than 15 ms also
-trigger damping even if the solver never returns. Sensor timeout is 30 ms.
+checks sensor age and command age. Both shipped HardPACT YAMLs now allow 10 ms
+completion time, 50 ms command age and 100 ms sensor/source age, as requested
+for the desktop simulation. The control period and QP constraint horizon remain
+5 ms; tolerating a late result does not extend its original numerical horizon.
+
+``hardpact_nominal_on_deadline: true`` selects bounded nominal policy torque
+when a CTRL update completes after 10 ms but within 50 ms, its sensor/source
+samples are still valid, and no publisher watchdog fault is already latched.
+It preserves the nominal position targets and physical gains and reconstructs
+FF = bounded_nominal_total - current_PD. No QP correction is retained or
+accumulated, policy history is not reset, and the state stays CTRL. The next
+update attempts the QP normally. This nominal action has no QP feasibility
+certificate. Set the flag to false (or omit it) to damp on completion overruns.
+The flags/limits are read at startup. See NOMINAL_DEADLINE.rst for tests.
+
+Stale/invalid inputs, already-latched watchdog faults, or completion beyond
+the command-age bound still damp. A stalled solver cannot keep an old command
+alive merely because sensor packets continue arriving.
 The publisher keeps valid Unitree PD packet fields and recomputes CRC for damping.
 Resume requires a new state-machine command. A callback process freeze or an
 OS scheduling stall of the publisher itself still needs the robot's own watchdog.
 These checks prevent stale commands from remaining active after computation or
 communication stops. Damping slows joints but does not support body weight or
-recover balance. ``watchdog=ok`` reports current freshness; a preceding 5 ms
-completion failure remains visible in ``deadline_misses``. On a deadline miss,
+recover balance. ``watchdog=ok`` reports current freshness; a preceding soft
+deadline miss remains visible in ``deadline_misses``. Handled cases increment
+``nominal_fallbacks`` and mark ``deadline_nominal`` in CSV diagnostics. QP
+candidate metrics are retained separately from the selected nominal torque.
+On a deadline miss,
 the status thread prints the latest ``[deadline]`` record with the originating
-state, complete elapsed time, inference, dynamics, assembly and solver times.
+state, complete elapsed time, inference, dynamics, assembly, solver times and
+the selected ``action=NOMINAL`` or ``action=DAMPING``.
 Console I/O stays outside the control callback. Time waiting for the command
 mutex is included when checking the deadline.
+Freshness stops also leave a persistent ``[watchdog]`` record with a trip count,
+failed sensor/source/command checks and their ages. Thus ``watchdog=ok`` in a
+later status line does not hide an earlier stop. The publisher reads the latest
+sensor timestamp before sampling its steady clock; sampling in the opposite
+order could falsely classify an intervening DDS arrival as a future timestamp.
+The command/source timestamps remain protected by the command mutex throughout.
+See WATCHDOG_RACE.rst for the deterministic race regression and the remaining
+measured scheduling limitation.
 
 MuJoCo DDS callbacks cache packets only. The physics thread computes PD+FF from
 fresh q/qd before **each** mj_step, clamps ctrl to scene actuator ranges and

@@ -43,6 +43,7 @@ public:
     // they are not safe concurrent views of an actively running controller.
     const unitree::common::BasicRobotInterface& dryRunRobot() const { return robot_interface; }
     uint64_t deadlineMisses() const { return deadline_misses.load(); }
+    uint64_t nominalDeadlineFallbacks() const { return nominal_deadline_fallbacks.load(); }
     const unitree::common::BasicUserController& controller() const { return *ctrl; }
     ~HardwareBridge();
 
@@ -57,7 +58,9 @@ private:
     void StartSendCmd();
     void LowStateMessageHandler(const void *message);
     void LowCmdWriteHandler();
-    void GuardCommand(int64_t now);
+    void GuardLatestCommand();
+    void GuardCommand(int64_t now,int64_t sensor_time);
+    void ReportWatchdog();
     void LoggingLoop();
     void PrintStatus();
     void RobotControl();
@@ -118,6 +121,7 @@ private:
         unitree::common::STATES state = unitree::common::STATES::DAMPING;
         unitree::common::BasicRobotInterface robot;
         std::array<double,10> hardpact_diagnostics{};
+        bool deadline_nominal=false;
     };
     std::atomic<bool> logging_enabled{false};
     std::vector<RobotLogEntry> log_buffer;
@@ -131,6 +135,7 @@ private:
     // control thread copies it under state_mutex alongside its actual sample.
     std::atomic<int64_t> last_lowstate_time_ns{0};
     bool hardpact_mode = false;
+    bool nominal_on_deadline = false;
     // Protected by cmd_mutex. Publisher damping must not renew these times:
     // otherwise its repeated writes could make a stalled computation look new.
     int64_t last_command_time_ns = 0, command_source_time_ns = 0;
@@ -139,13 +144,24 @@ private:
     // control loop consumes it and stops; a late result cannot clear it merely
     // by reaching CommitControl after the watchdog has already fired.
     std::atomic<bool> command_fault{false};
+    // cmd_mutex protects this persistent record. Current freshness may recover
+    // before the next status print, but the reason for a latched stop must not.
+    struct WatchdogRecord {
+        uint64_t count=0;
+        unsigned reasons=0; // bit 0 latest sensor, bit 1 source, bit 2 command
+        double sensor_ms=0,source_ms=0,command_ms=0;
+    };
+    WatchdogRecord last_watchdog;
+    uint64_t reported_watchdog_count=0;
     std::atomic<uint64_t> deadline_misses{0};
+    std::atomic<uint64_t> nominal_deadline_fallbacks{0};
     // Rare fault snapshot, written by control and read by the status thread.
     // Keep console I/O out of the 200 Hz path. count and phase timings belong
     // to one completed-late update; phases are zero outside CTRL.
     struct DeadlineRecord {
         uint64_t count=0;
         unsigned int state=0;
+        bool nominal=false;
         double elapsed_us=0,inference_us=0,dynamics_us=0,assembly_us=0,primary_us=0,recovery_us=0;
     };
     std::mutex deadline_mutex;
