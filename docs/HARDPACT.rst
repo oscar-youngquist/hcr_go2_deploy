@@ -150,6 +150,31 @@ change executed torque relative to the selected value at the command snapshot.
 CSV formatting and file I/O are outside the measured controller/bridge update.
 Timing is unpaced host compute time, not asynchronous DDS scheduling validation.
 
+CSV timing and correction magnitude
+-----------------------------------
+
+D-pad left starts the hardware/visual-sim bridge CSV; D-pad right flushes and
+closes it. Rows follow the control callbacks (nominally 200 Hz). ``inference_us``
+includes observation/history, forward, physics decoders and action reconstruction
+on the 50 Hz inference substeps; it is zero on held substeps. ``dynamics_us``,
+``assembly_us``, ``primary_us`` and ``recovery_us`` measure those individual
+phases. ``controller_us`` measures Calculate(), not the complete bridge callback
+including KF, logging or publication. A skipped recovery has zero elapsed time.
+
+There is no dedicated correction-magnitude CSV column. For CTRL rows, derive
+the actual selected correction per joint in Nm from existing columns::
+
+  nominal_bounded[j] = clamp(requested_total_torque[j], -limit[j], limit[j])
+  correction[j] = selected_total_torque[j] - nominal_bounded[j]
+  magnitude[j] = abs(correction[j])
+
+The limits repeat [23.7, 23.7, 45.43] Nm per leg. Clamp the requested nominal
+first: subtracting the raw request also includes actuator saturation, which is
+not QP intervention. Corrections include execution caps (12/12/18 Nm per leg),
+and are zero for nominal fallback/QP-off. They are selected command corrections,
+not measured motor-torque differences or the uncapped solver candidate. Restrict
+this calculation to CTRL rows; posture transitions are not QP execution.
+
 Timing and state ownership
 --------------------------
 
@@ -174,8 +199,8 @@ update is exempt from the deadline, and warmup does not advance policy history.
 The generic controller hook defaults to a no-op for PACT/DACT. See
 CONTROL_THREAD.rst for the reproduced failure and regression results.
 
-At every substep the live orientation/joints/estimated body twist rebuild full
-floating-base mechanics, PD, normalized QP and FF. Nominal q targets and FF
+At every substep the fresh orientation/joints/gyro and held neural linear
+velocity rebuild full floating-base mechanics, PD, normalized QP and FF. Nominal q targets and FF
 actor actions are held; corrections never accumulate. All solver buffers have
 fixed capacity allocated in constructors, and dynamics data are reused. LibTorch
 still allocates tensors internally; this is not a certified malloc-free or
@@ -252,7 +277,29 @@ The explicit network retains its learned contact probabilities, terrain-relative
 height and held velocity for height damping. Contact >= .5 determines stance.
 Held GRF forces and both wrench force/moment vectors rotate by **fresh yaw**
 every substep. Moments already refer to the base origin and are not shifted
-again. Dynamics/planar tracking instead use the fresh hardware KF velocity.
+again. Dynamics and planar tracking use the neural BODY linear velocity
+(``explicit[:3]``, m/s with the pinned unit velocity scale), held at 50 Hz.
+Height damping uses that same velocity rotated by the fresh full orientation.
+Angular velocity and joint rates still come from the current sensor snapshot.
+The optional KF is diagnostic only; ``torso_*_est`` CSV fields refer to the KF,
+not the neural estimate. Disabling ``use_kalman_filter`` does not change control.
+Earlier validation reports used KF velocity for dynamics/planar tracking and
+must not be read as validation of this updated velocity source.
+
+The 2026-12-04 neural-velocity change rebuilt the deployment and test targets.
+All six original/finetuned loop, bridge and recurrent-thread tests passed,
+including model-output velocity parity, 50 Hz body-frame hold, QP independence
+from changed/nonfinite KF diagnostics, and startup with the KF disabled.
+Finetuned QP-on flat-ground trials completed 20 s at vx=0.8 m/s and 30 s of
+random commands (seed 20261204, 3 s holds), using visual startup and the prepared
+control thread. All 10,000 candidates accepted primary; no falls, deadline
+misses or actuator-limit violations occurred. Forward vx RMS tracking error
+was 0.1811 m/s; random vx/vy/wz RMS errors were 0.2317/0.1236 m/s / 0.1663 rad/s.
+The random trial still had a 0.05743 rad joint-envelope excursion. Complete
+bridge p50/p95/p99/max were 344/1466/1774/2181 microseconds forward and
+352/1511/1811/3063 microseconds random. Logs/CSVs are in the ignored
+``docs/validation/neural_velocity_2026_12_04/`` directory. These were mocked
+transport simulations on x86, not physical-robot or Jetson timing validation.
 
 The existing KF's rotation direction was reversed. HardPACT enables corrected
 body-to-world acceleration/kinematics and world-to-body velocity; DACT keeps its

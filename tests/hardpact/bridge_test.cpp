@@ -101,5 +101,24 @@ int main(int argc,char** argv) try {
     damping(bridge.dryRunWatchdog(now()));
     HardwareBridgeTestAccess::report(bridge);
     require(bridge.nominalDeadlineFallbacks()==1,"latched watchdog fault revived nominal control");
+    // A YAML-disabled diagnostic KF must still permit HardPACT startup and
+    // produce the same first control packet, using the neural velocity alone.
+    struct TemporaryConfig {
+        std::filesystem::path path=std::filesystem::temp_directory_path()/
+            ("hardpact-no-kf-"+std::to_string(now())+".yaml");
+        ~TemporaryConfig() {std::error_code error;std::filesystem::remove(path,error);}
+    } temporary;
+    auto cfg=YAML::Clone(config);cfg["use_kalman_filter"]=false;
+    cfg["hardpact_bundle"]=(std::filesystem::absolute(argv[1]).parent_path()/
+        config["hardpact_bundle"].as<std::string>()).lexically_normal().string();
+    {std::ofstream file(temporary.path);file<<cfg;require(bool(file),"write KF-disabled configuration");}
+    HardwareBridge no_kf(temporary.path.string(),"/tmp/hardpact-no-kf.csv",false);
+    no_kf.initializeDryRun();auto without=no_kf.dryRunStep(sample,{0,0,0},true);
+    require(HardwareBridgeTestAccess::active(no_kf),"KF-disabled HardPACT did not enter CTRL");
+    for(int j=0;j<12;++j) {
+        const auto& a=packet.motor_cmd()[j];const auto& b=without.motor_cmd()[j];
+        require(a.q()==b.q()&&a.kp()==b.kp()&&a.kd()==b.kd()&&std::abs(a.tau()-b.tau())<2e-5,
+            "disabling diagnostic KF changed issued packet");
+    }
     std::cout<<"PASS nominal deadline fallback/reconstruction/resume, soft deadline, stale/late damping, strict option, arrival race and CRC; no DDS initialized\n";return 0;
 } catch(const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}

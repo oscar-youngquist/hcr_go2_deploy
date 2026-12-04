@@ -30,6 +30,9 @@ public:
     struct Diagnostics {
         hardpact::Result result;
         hardpact::V12 requested_total, selected_total;
+        // Held 50 Hz model velocity [m/s], BODY axes, actually used by dynamics
+        // and QP tracking. This is distinct from the bridge's logged KF estimate.
+        Eigen::Vector3d neural_velocity_body=Eigen::Vector3d::Zero();
         double inference_us=0,dynamics_us=0,assembly_us=0,total_us=0;
         uint64_t policy_updates=0,substeps=0;
         bool deadline_nominal=false;

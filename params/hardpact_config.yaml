@@ -26,9 +26,9 @@ command_deadline_ms: 10
 # unchanged position targets/gains. Invalid/stale data, a prior watchdog fault
 # or completion beyond command_timeout_ms still selects damping.
 hardpact_nominal_on_deadline: true
-# Hardware-available body velocity comes from IMU/joint/foot-force estimation.
-# QP current-height/contact estimates remain learned outputs. estimator_dt initializes
-# the filter; the audited path then integrates each distinct sensor timestamp.
+# Optional diagnostic KF from IMU/joints/foot forces, recorded in torso_*_est.
+# HardPACT uses the neural velocity, height and contact estimates for control.
+# estimator_dt initializes the KF, which then integrates distinct sensor timestamps.
 use_kalman_filter: true
 estimator_dt: 0.005
 # Buffer/flush settings; logging overhead still belongs to the host runtime

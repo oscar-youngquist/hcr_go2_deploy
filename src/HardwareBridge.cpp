@@ -99,7 +99,8 @@ HardwareBridge::HardwareBridge(const std::string &config_file_path,
     // timestamp-based integration. Legacy PACT keeps its estimator conventions.
     if (!cfg["use_kalman_filter"] || cfg["use_kalman_filter"].as<bool>())
         torso_estimator=std::make_unique<LinearKFObserver>(config_file_path,cfg["dt"].as<float>(),hardpact_mode);
-    else if(hardpact_mode) throw std::runtime_error("HardPACT requires timestamped hardware velocity estimation");
+    // HardPACT uses neural velocity for control; the KF is an optional,
+    // independent diagnostic. Its absence must not change controller inputs.
 }
 
 HardwareBridge::~HardwareBridge()

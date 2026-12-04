@@ -2,6 +2,7 @@
 #include "command_watchdog.hpp"
 #include "linear_kf_observer.hpp"
 #include "fixtures.hpp"
+#include <torch/script.h>
 #include <thread>
 #include <filesystem>
 #include <chrono>
@@ -48,6 +49,43 @@ int main(int argc,char** argv) try {
     LinearKFObserver observer(argv[1],.005,true);
     const auto config=YAML::LoadFile(argv[1]);
     auto bundle=(std::filesystem::absolute(argv[1]).parent_path()/config["hardpact_bundle"].as<std::string>()).lexically_normal();
+    // Independently evaluate the export on a reset observation. Verify the
+    // controller's velocity source/units against actual model output, then
+    // perturb only KF diagnostics, including NaN: neither QP nor issued packet
+    // may depend on them. This catches reintroducing the old KF control input.
+    {
+        torch::InferenceMode guard;
+        auto policy=torch::jit::load(bundle.string()+"/policy.pt");policy.eval();
+        robot.jvel.fill(0);robot.completed_total_torque.fill(0);
+        auto q_tensor=torch::from_blob(robot.jpos.data(),{1,12},torch::kFloat32).clone();
+        auto obs=policy.get_method("observation")({torch::zeros({1,3}),torch::tensor({{0.f,0.f,-1.f}}),
+            torch::zeros({1,3}),q_tensor,torch::zeros({1,12}),torch::zeros({1,24})}).toTuple();
+        auto history=policy.get_method("append_history")({torch::zeros({1,1140}),obs->elements()[1]}).toTensor();
+        auto explicit_state=policy.forward({obs->elements()[0],history}).toTuple()->elements()[2].toTensor();
+        const Eigen::Vector3d expected_velocity=Eigen::Map<Eigen::Vector3f>(explicit_state.data_ptr<float>()).cast<double>()/
+            policy.attr("lin_scale").toDouble();
+        controller.reset(robot,gamepad);controller.GetInput(robot,gamepad);controller.Calculate();
+        compare("controller neural velocity",controller.diagnostics().neural_velocity_body,expected_velocity,2e-6,2e-6);
+        const auto baseline=controller.diagnostics();
+        for(float diagnostic:{123.f,std::numeric_limits<float>::quiet_NaN()}) {
+            robot.torso_vel_body_est.fill(diagnostic);
+            controller.reset(robot,gamepad);controller.GetInput(robot,gamepad);controller.Calculate();
+            require((controller.diagnostics().selected_total-baseline.selected_total).norm()<1e-8&&
+                std::abs(controller.diagnostics().result.objective-baseline.result.objective)<1e-8,
+                "diagnostic KF velocity changed QP or issued torque");
+        }
+        for(int substep=1;substep<4;++substep) {
+            // A changing orientation between policy calls must not rotate the
+            // held BODY components themselves. World conversion is downstream.
+            Eigen::Quaternionf rotation(Eigen::AngleAxisf(.1f*substep,Eigen::Vector3f::UnitZ()));
+            robot.quat={rotation.w(),rotation.x(),rotation.y(),rotation.z()};
+            controller.GetInput(robot,gamepad);controller.Calculate();
+            require((controller.diagnostics().neural_velocity_body-baseline.neural_velocity_body).norm()==0,
+                "body neural velocity changed between policy updates");
+        }
+        require(controller.diagnostics().policy_updates==1,"velocity hold reran inference");
+        robot.quat={1,0,0,0};robot.torso_vel_body_est.fill(0);
+    }
     hardpact::Dynamics mechanics(bundle.string()+"/go2.urdf");
     hardpact::Q19 q=hardpact::Q19::Zero();q[6]=1;
     for(int i=0;i<12;++i) q[i+7]=controller.stand_pos[i];
@@ -112,5 +150,5 @@ int main(int argc,char** argv) try {
         catch(const std::exception&) {rejected=true;}
         require(rejected,"invalid height target accepted");
     }
-    std::cout<<"PASS scheduling, reconstruction, reset, watchdog, IMU frames, YAML height objective/default/validation\n";return 0;
+    std::cout<<"PASS scheduling, reconstruction, reset, watchdog, IMU frames, neural velocity source/hold, KF independence, YAML height objective/default/validation\n";return 0;
 } catch(const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}

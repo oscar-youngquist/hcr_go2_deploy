@@ -75,9 +75,10 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-// One solve's input. q/qd, orientation and body twist refresh at 200 Hz.
-// force/contact/height and the estimated velocity used for height damping
-// originate in held 50 Hz predictions; their world axes refresh with live pose.
+// One solve's input. q/qd, orientation and body angular rate refresh at 200 Hz.
+// Deployment force/contact/height and BODY linear velocity originate in held
+// 50 Hz neural predictions; their world axes refresh with live pose. Numerical
+// fixtures may supply independent velocities to check each assembly term.
 // All fields used by assemble() must be populated by the caller before solving.
 struct Input {
     Mechanics mechanics;
@@ -90,9 +91,10 @@ struct Input {
     Eigen::Matrix<double,6,1> wrench;
     Eigen::Vector4d contact;
     Eigen::Quaterniond orientation{Eigen::Quaterniond::Identity()};
-    // command = body vx, vy [m/s], body wz [rad/s]. Fresh velocity_body is
-    // the hardware estimate; estimated_velocity_world is the HELD neural
-    // velocity rotated by current attitude, used only for height damping.
+    // command = body vx, vy [m/s], body wz [rad/s]. Deployment velocity_body is
+    // the HELD neural linear velocity for mechanics and planar tracking;
+    // estimated_velocity_world is that velocity rotated by current attitude
+    // for height damping. omega_body is fresh IMU angular velocity [rad/s].
     Eigen::Vector3d velocity_body, omega_body, command, estimated_velocity_world;
     // Learned terrain-relative torso height [m], not KF world z and not a
     // height error. The default initializer does not replace the live estimate.

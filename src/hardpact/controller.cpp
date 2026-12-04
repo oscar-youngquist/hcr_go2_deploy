@@ -126,10 +126,12 @@ void HardPACTController::GetInput(BasicRobotInterface& robot,Gamepad& pad) {
     Eigen::Vector3d down=t.input.orientation.conjugate()*(-Eigen::Vector3d::UnitZ());
     for(int i=0;i<3;++i) {
         t.gravity.data_ptr<float>()[i]=down[i];t.input.command[i]=cmd[i];
-        t.input.omega_body[i]=robot.gyro[i];t.input.velocity_body[i]=robot.torso_vel_body_est[i];
+        t.input.omega_body[i]=robot.gyro[i];
     }
     for(int i=0;i<12;++i) {t.input.q[i]=robot.jpos[i];t.input.qd[i]=robot.jvel[i];}
-    if(!t.input.q.allFinite()||!t.input.qd.allFinite()||!t.input.omega_body.allFinite()||!t.input.velocity_body.allFinite()||!t.input.command.allFinite())
+    // KF outputs are diagnostic only. Linear velocity is populated from the
+    // held neural prediction in Calculate(), after the first policy update.
+    if(!t.input.q.allFinite()||!t.input.qd.allFinite()||!t.input.omega_body.allFinite()||!t.input.command.allFinite())
         throw std::runtime_error("Nonfinite HardPACT sensor/command snapshot");
     // Hardware supplies reconstructed saturated PD+FF from the preceding
     // command at the latest sensor snapshot. It is NOT tau_est and is not an
@@ -185,11 +187,16 @@ void HardPACTController::Calculate() {
     }
     for(int i=0;i<2;++i) in.wrench.segment<3>(3*i)=yawR*Eigen::Map<Eigen::Vector3f>(t.wrench_yaw.data_ptr<float>()+3*i).cast<double>();
     // The learned height and contact probabilities retain export semantics.
-    // Learned body velocity supplies height-objective damping; fresh KF body
-    // velocity separately supplies the mechanics and base-velocity objective.
+    // The learned BODY linear velocity supplies BOTH floating-base dynamics /
+    // planar tracking and height damping. Hold body components across the four
+    // 5 ms substeps; rotate into WORLD with the current IMU attitude each time.
+    // Gyro and joint rates remain fresh sensor inputs. KF velocity never enters
+    // the controller, even when enabled for independent diagnostic comparison.
     // explicit[:3] is observation-scaled velocity; this pinned bundle's
     // lin_vel scale is exactly 1.0, so no additional unscaling is needed here.
-    in.estimated_velocity_world=R*Eigen::Map<Eigen::Vector3f>(t.explicit_state.data_ptr<float>()).cast<double>();in.height=t.explicit_state.data_ptr<float>()[11];
+    in.velocity_body=Eigen::Map<Eigen::Vector3f>(t.explicit_state.data_ptr<float>()).cast<double>();
+    in.estimated_velocity_world=R*in.velocity_body;in.height=t.explicit_state.data_ptr<float>()[11];
+    t.diag.neural_velocity_body=in.velocity_body;
     // Pinocchio q = [world_xyz, quaternion_xyzw, canonical_joints], while v =
     // [body_linear, body_angular, canonical_joint_rates]. Absolute translation
     // is arbitrary for these nominal dynamics and world-aligned frame-origin
