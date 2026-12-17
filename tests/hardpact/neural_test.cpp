@@ -8,6 +8,9 @@ int main(int argc,char** argv) try {
     hardpact::verifyBundle(argv[1]);Fixtures f(argv[1]);
     at::set_num_threads(1);at::set_num_interop_threads(1);torch::InferenceMode guard;
     auto module=torch::jit::load(std::string(argv[1])+"/policy.pt");module.eval();
+    const auto& physics_args=module.get_method("physics").function().getSchema().arguments();
+    require(physics_args.size()==4||physics_args.size()==5,"unsupported physics argument count");
+    const bool physics_with_nominal=physics_args.size()==5;
     // A replacement checkpoint may change weights, but must retain every
     // public schema and all physical scales/defaults used by the native host.
     // Compare actual loaded artifacts, not only their accompanying metadata.
@@ -17,7 +20,15 @@ int main(int argc,char** argv) try {
         require(module.get_methods().size()==reference.get_methods().size(),"public method count changed");
         for(const auto& method:reference.get_methods()) {
             auto current=module.find_method(method.name());require(bool(current),"missing method "+method.name());
-            std::ostringstream a,b;a<<method.function().getSchema();b<<current->function().getSchema();
+            auto expected=method.function().getSchema();
+            // Only this named v3 extension is permitted. Retain exact schema
+            // comparisons for all other methods and all existing arguments.
+            if(method.name()=="physics"&&physics_with_nominal) {
+                auto args=expected.arguments();
+                args.emplace_back("current_nominal_total_nm",c10::TensorType::get());
+                expected=expected.cloneWithArguments(std::move(args));
+            }
+            std::ostringstream a,b;a<<expected;b<<current->function().getSchema();
             require(a.str()==b.str(),"schema changed: "+method.name());
         }
         for(const char* name:{"obs_dim","history_dim"})
@@ -50,8 +61,16 @@ int main(int argc,char** argv) try {
     for(const std::string prefix:{"b1_","b8_"}) {
         auto result=module.forward({tensor(prefix+"obs"),tensor(prefix+"history")}).toTuple();
         check(prefix+"action",result->elements()[0].toTensor());check(prefix+"latent",result->elements()[1].toTensor());check(prefix+"explicit",result->elements()[2].toTensor());
-        auto physics=module.get_method("physics")({result->elements()[1],result->elements()[2],tensor(prefix+"previous_executed_total_nm")}).toTuple();
+        std::vector<torch::jit::IValue> inputs{result->elements()[1],result->elements()[2],tensor(prefix+"previous_executed_total_nm")};
+        if(physics_with_nominal) inputs.push_back(tensor(prefix+"current_nominal_total_nm"));
+        auto physics=module.get_method("physics")(inputs).toTuple();
         check(prefix+"grf_yaw_n",physics->elements()[0].toTensor());check(prefix+"wrench_yaw_raw",physics->elements()[1].toTensor());check(prefix+"wrench_yaw_qp",physics->elements()[2].toTensor());
+        if(physics_with_nominal) {
+            inputs.back()=inputs.back().toTensor()+5.f;
+            auto changed=module.get_method("physics")(inputs).toTuple();
+            require(!torch::equal(changed->elements()[0].toTensor(),physics->elements()[0].toTensor()),"GRF ignores nominal torque");
+            require(torch::equal(changed->elements()[1].toTensor(),physics->elements()[1].toTensor()),"nominal torque changed wrench");
+        }
     }
     // Extreme velocity proves current clipping and RAW history differ.
     auto zero3=torch::zeros({1,3}),zero12=torch::zeros({1,12});

@@ -81,3 +81,14 @@ if(EXISTS "${HARDPACT_LIQUID_BUNDLE}/policy.pt")
     add_test(NAME hardpact_liquid_bridge COMMAND hardpact_bridge_test "${CMAKE_CURRENT_SOURCE_DIR}/params/hardpact_liquid_config.yaml")
     add_test(NAME hardpact_liquid_thread COMMAND hardpact_thread_test "${CMAKE_CURRENT_SOURCE_DIR}/params/hardpact_liquid_config.yaml")
 endif()
+
+# RSS schema 20 retains the mechanics/QP contract but adds initial nominal
+# torque to the physics decoder. Exercise the common tests with its own fixtures.
+set(HARDPACT_RSS_BUNDLE "${CMAKE_CURRENT_SOURCE_DIR}/models/go2_rss_full_17500")
+if(EXISTS "${HARDPACT_RSS_BUNDLE}/policy.pt")
+    add_test(NAME hardpact_rss_core COMMAND hardpact_core_test "${HARDPACT_RSS_BUNDLE}")
+    add_test(NAME hardpact_rss_neural COMMAND hardpact_neural_test "${HARDPACT_RSS_BUNDLE}" "${HARDPACT_BUNDLE}")
+    add_test(NAME hardpact_rss_loop COMMAND hardpact_loop_test "${CMAKE_CURRENT_SOURCE_DIR}/params/hardpact_rss_config.yaml")
+    add_test(NAME hardpact_rss_bridge COMMAND hardpact_bridge_test "${CMAKE_CURRENT_SOURCE_DIR}/params/hardpact_rss_config.yaml")
+    add_test(NAME hardpact_rss_thread COMMAND hardpact_thread_test "${CMAKE_CURRENT_SOURCE_DIR}/params/hardpact_rss_config.yaml")
+endif()

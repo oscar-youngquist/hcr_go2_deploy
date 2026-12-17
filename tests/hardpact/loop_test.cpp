@@ -85,6 +85,46 @@ int main(int argc,char** argv) try {
         }
         require(controller.diagnostics().policy_updates==1,"velocity hold reran inference");
         robot.quat={1,0,0,0};robot.torso_vel_body_est.fill(0);
+
+        // Compare the actual host/decoder boundary against an independent
+        // exported rollout across three policy timestamps. Fresh q/qd and a
+        // different preceding total arrive EVERY substep, while decoded GRF
+        // must remain held. A large initial rate exercises nominal saturation;
+        // sentinels distinguish previous-substep torque from current QP output.
+        const bool v3=policy.get_method("physics").function().getSchema().arguments().size()==5;
+        auto history_ref=torch::zeros({1,1140}),action_ref=torch::zeros({1,24});
+        torch::Tensor nominal_ref,previous_ref,grf_ref;
+        auto limits=torch::from_blob(controller.jtau_lim.data(),{1,12},torch::kFloat32).clone();
+        controller.reset(robot,gamepad);
+        for(int tick=0;tick<9;++tick) {
+            robot.jpos=controller.stand_pos;robot.jpos[0]+=.001f*tick;
+            robot.jvel[0]=tick==0?100.f:.2f*tick;
+            robot.completed_total_torque.fill(.5f*(tick+1));
+            if(tick%4==0) {
+                auto q_ref=torch::from_blob(robot.jpos.data(),{1,12},torch::kFloat32).clone();
+                auto qd_ref=torch::from_blob(robot.jvel.data(),{1,12},torch::kFloat32).clone();
+                auto observation=policy.get_method("observation")({torch::zeros({1,3}),torch::tensor({{0.f,0.f,-1.f}}),
+                    torch::zeros({1,3}),q_ref,qd_ref,action_ref}).toTuple();
+                history_ref=policy.get_method("append_history")({history_ref,observation->elements()[1]}).toTensor();
+                auto network=policy.forward({observation->elements()[0],history_ref}).toTuple();
+                auto actions=policy.get_method("action_commands")({network->elements()[0]}).toTuple();
+                action_ref=actions->elements()[0].toTensor();
+                // Independently reconstruct bounded nominal in float32 Nm.
+                nominal_ref=(controller.ctrl_kp*(actions->elements()[1].toTensor()-q_ref)-
+                    controller.ctrl_kd*qd_ref+actions->elements()[2].toTensor()).clamp(-limits,limits);
+                previous_ref=tick==0?torch::zeros({1,12}):torch::from_blob(robot.completed_total_torque.data(),{1,12},torch::kFloat32).clone();
+                std::vector<torch::jit::IValue> args{network->elements()[1],network->elements()[2],previous_ref};
+                if(v3) args.push_back(nominal_ref);
+                grf_ref=policy.get_method("physics")(args).toTuple()->elements()[0].toTensor().reshape({1,12});
+            }
+            controller.GetInput(robot,gamepad);controller.Calculate();
+            auto vector=[](torch::Tensor t)->hardpact::V12 {return Eigen::Map<Eigen::Matrix<float,12,1>>(t.data_ptr<float>()).cast<double>();};
+            compare("held previous decoder torque",controller.diagnostics().decoder_previous_total,vector(previous_ref),1e-7,1e-7);
+            if(v3) compare("held initial nominal decoder torque",controller.diagnostics().decoder_nominal_total,vector(nominal_ref),2e-6,2e-6);
+            compare("host decoder GRF",controller.diagnostics().predicted_grf_yaw,vector(grf_ref),2e-6,2e-6);
+        }
+        require(controller.diagnostics().policy_updates==3,"decoder policy cadence");
+        robot.jpos=controller.stand_pos;robot.jvel.fill(0);robot.completed_total_torque.fill(0);
     }
     hardpact::Dynamics mechanics(bundle.string()+"/go2.urdf");
     hardpact::Q19 q=hardpact::Q19::Zero();q[6]=1;

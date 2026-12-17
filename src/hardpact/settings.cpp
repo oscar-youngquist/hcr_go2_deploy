@@ -32,12 +32,14 @@ void verifyBundle(const std::string& root) {
     // replacing a model and editing its adjacent checksum list would silently
     // redefine the numerical contract. JSON is parsed with the existing YAML
     // dependency, which supports these JSON documents.
-    // Both exports have identical mechanics/QP/controller contracts. Pin each
+    // These exports share mechanics/QP settings; RSS adds nominal-torque decoder
+    // conditioning, dispatched by the neural controller's method schema. Pin each
     // complete manifest independently; accepting new weights never disables
     // per-file integrity checks or changes the default checkpoint selection.
     const auto manifest=digest(path/"SHA256.json");
     if(manifest!="9d0d0950bf16650dd3a987e5bd7e6350527747b41c391f665cdc11be6bd41ce5" &&
-       manifest!="a24042ed725447833110af2523b9f141e3747e59fc89631f1fe72f35e56c7e63")
+       manifest!="a24042ed725447833110af2523b9f141e3747e59fc89631f1fe72f35e56c7e63" &&
+       manifest!="67c6d72b66d76622d74c88a2fd41af06d44c8f0be0d8e6c50791a7dbb791f1f3")
         throw std::runtime_error("Not a pinned HardPACT checksum manifest");
     for(const auto& item:YAML::LoadFile((path/"SHA256.json").string())) {
         const auto name=item.first.as<std::string>();

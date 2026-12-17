@@ -4,12 +4,13 @@ cd "$(dirname "$0")/.."
 # Verify the immutable handoff before extraction; runtime startup additionally
 # checks its pinned manifest and every listed file, not just this ZIP checksum.
 archive="${1:-../nov29_14000_handoff.zip}"
-# Choose by verified bytes, not an arbitrary filename. Both known exports stay
+# Choose by verified bytes, not an arbitrary filename. The known exports stay
 # immutable, and extraction never replaces the original default policy.
 archive_hash=$(sha256sum "$archive")
 case "${archive_hash%% *}" in
   32fc5cdba5b5b34d4543cb090f1a16fe3dce35840ad7ba72e96d87e5260ca642) bundle=nov29_14000_handoff ;;
   e1d842e273724a534c694e69e9e0a50a5c7a2ff2a3ca250cfa867e5273b4a318) bundle=liquid_finetuned_24000_handoff ;;
+  afe89943b79fc795743885cfd6fd714ccb36af965b6659f88e6a8b7d78b54d19) bundle=go2_rss_full_17500 ;;
   *) printf 'Unrecognized HardPACT archive checksum: %s\n' "$archive" >&2; exit 1 ;;
 esac
 mkdir -p models

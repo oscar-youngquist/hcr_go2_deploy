@@ -29,13 +29,17 @@ struct HardPACTController::Impl {
     // and 12 previous completed-substep torques. History advances only at 50 Hz.
     torch::Tensor history=torch::zeros({1,1140}),previous_action=torch::zeros({1,24}),previous_total=torch::zeros({1,12});
     torch::Tensor q=torch::zeros({1,12}),qd=torch::zeros({1,12}),command=torch::zeros({1,3}),gravity=torch::zeros({1,3}),omega=torch::zeros({1,3});
+    // RSS v3 conditions GRF on initial bounded nominal PD+FF as well as previous
+    // executed torque. These float32 buffers use physical wire gains, with no
+    // simulated strength/feedback multiplier. They are never QP corrections.
+    torch::Tensor kp=torch::zeros({1,12}),kd=torch::zeros({1,12}),limits=torch::zeros({1,12}),unity=torch::ones({1,12});
     // Held neural predictions are in the export's frames: GRF/wrench are yaw
     // aligned, explicit velocity is body aligned. Re-express them using the
     // fresh orientation each substep without rerunning the network.
     torch::Tensor explicit_state,grf_yaw,wrench_yaw;
     hardpact::V12 target=hardpact::V12::Zero(),nominal_ff=hardpact::V12::Zero();
     BasicRobotInterface state;
-    bool qp_enabled=true,have_prediction=false;
+    bool qp_enabled=true,have_prediction=false,physics_with_nominal=false;
     Diagnostics diag;
     explicit Impl(std::string path):config(std::move(path)){}
 };
@@ -66,6 +70,7 @@ void HardPACTController::loadParam() {
     ctrl_kp=cfg["ctrl_kp"].as<float>();ctrl_kd=cfg["ctrl_kd"].as<float>();
     if(!std::isfinite(ctrl_kp)||!std::isfinite(ctrl_kd)||ctrl_kp<0||ctrl_kd<0) throw std::runtime_error("Invalid physical Unitree gains");
     t.input.kp.setConstant(ctrl_kp);t.input.kd.setConstant(ctrl_kd);
+    t.kp.fill_(ctrl_kp);t.kd.fill_(ctrl_kd);
     for(int i=0;i<12;++i) {
         // Export buffers specify identical front/rear thigh defaults.
         stand_pos[i]=i%3==0?(i/3%2==0?-.1f:.1f):i%3==1?.8f:-1.5f;
@@ -73,12 +78,22 @@ void HardPACTController::loadParam() {
         // Expose limits to the bridge/fallback. These are QP envelopes, not
         // an instruction to clip the policy's nominal position targets.
         jpos_lim_min[i]=t.settings->qmin[i];jpos_lim_max[i]=t.settings->qmax[i];jtau_lim[i]=t.settings->limits[i];
+        t.limits.data_ptr<float>()[i]=jtau_lim[i];
     }
     t.qp_enabled=cfg["hardpact_qp_enabled"]?cfg["hardpact_qp_enabled"].as<bool>():true;
 }
 void HardPACTController::loadPolicy() {
     at::set_num_threads(1); // one CPU inference worker; no Python/CUDA boundary
     auto& t=*impl_;t.policy=torch::jit::load(t.bundle+"/policy.pt");t.policy.eval();
+    // Inspect once, before priming. The verified Nov29/liquid exports take
+    // three tensors; RSS schema 20 takes a fourth current-nominal torque tensor.
+    // Argument counts include TorchScript's self. Never guess by filename or
+    // catch an inference exception and silently retry with different semantics.
+    const auto& args=t.policy.get_method("physics").function().getSchema().arguments();
+    if(args.size()!=4&&args.size()!=5) throw std::runtime_error("Unsupported HardPACT physics schema");
+    t.physics_with_nominal=args.size()==5;
+    if(t.physics_with_nominal&&args.back().name()!="current_nominal_total_nm")
+        throw std::runtime_error("Unsupported HardPACT fourth physics input");
     // Prime JIT execution before commands can leave the bridge. No history update.
     for(int i=0;i<8;++i) DummyCalculate();
 }
@@ -96,8 +111,12 @@ void HardPACTController::prepareControlThread() {
 void HardPACTController::DummyCalculate() {
     torch::InferenceMode guard;auto& t=*impl_;
     auto output=t.policy.forward({torch::zeros({1,57}),torch::zeros({1,1140})}).toTuple();
-    t.policy.get_method("physics")({output->elements()[1],output->elements()[2],torch::zeros({1,12})});
-    t.policy.get_method("action_commands")({output->elements()[0]});
+    auto action=t.policy.get_method("action_commands")({output->elements()[0]}).toTuple();
+    if(t.physics_with_nominal) {
+        auto nominal=t.policy.get_method("nominal")({action->elements()[1],action->elements()[2],t.q,t.qd,
+            t.kp,t.kd,t.unity,t.unity,t.unity,t.limits}).toTuple();
+        t.policy.get_method("physics")({output->elements()[1],output->elements()[2],torch::zeros({1,12}),nominal->elements()[2]});
+    } else t.policy.get_method("physics")({output->elements()[1],output->elements()[2],torch::zeros({1,12})});
     auto obs=t.policy.get_method("observation")({t.command,t.gravity,t.omega,t.q,t.qd,t.previous_action}).toTuple();
     // Exercise the exported method without retaining its returned history.
     // Priming must not consume a real observation or change the reset phase.
@@ -160,11 +179,6 @@ void HardPACTController::Calculate() {
         t.history=t.policy.get_method("append_history")({t.history,observation->elements()[1]}).toTensor();
         auto neural=t.policy.forward({observation->elements()[0],t.history}).toTuple();
         t.explicit_state=neural->elements()[2].toTensor();
-        // forward returns (raw_action, latent, explicit_state). physics uses
-        // the most recent completed-substep total torque, not the last policy
-        // update's torque or the motor measurement. Slot 2 is clipped wrench.
-        auto physics=t.policy.get_method("physics")({neural->elements()[1],t.explicit_state,t.previous_total}).toTuple();
-        t.grf_yaw=physics->elements()[0].toTensor();t.wrench_yaw=physics->elements()[2].toTensor();
         auto action=t.policy.get_method("action_commands")({neural->elements()[0]}).toTuple();
         // Keep the clipped, dimensionless issued action for the next observation.
         // action_commands clamps it to +/-50, then forms q*=default_q+.25*a_pos
@@ -172,6 +186,25 @@ void HardPACTController::Calculate() {
         // or add DACT's extra position/FF clipping after action_commands.
         t.previous_action=action->elements()[0].toTensor();
         t.target=v12(action->elements()[1].toTensor());t.nominal_ff=v12(action->elements()[2].toTensor());
+        // Select the new action BEFORE v3 physics. Deployment adds no artificial
+        // training delay, so this target/FF pair is the command being executed.
+        // Evaluate the export's float32 nominal helper at the interval's initial
+        // q/qd, including physical PD and actuator saturation exactly once. Only
+        // GRF uses this extra input; the exported wrench head ignores it.
+        std::vector<torch::jit::IValue> inputs{neural->elements()[1],t.explicit_state,t.previous_total};
+        if(t.physics_with_nominal) {
+            auto nominal=t.policy.get_method("nominal")({action->elements()[1],action->elements()[2],t.q,t.qd,
+                t.kp,t.kd,t.unity,t.unity,t.unity,t.limits}).toTuple();
+            inputs.push_back(nominal->elements()[2]);
+            t.diag.decoder_nominal_total=v12(nominal->elements()[2].toTensor());
+        }
+        // Previous torque is the LAST completed substep, zero on reset. Decode
+        // once at 50 Hz and hold both conditioning values/predictions for all
+        // four QPs; fresh substep PD below must NOT recondition this decoder.
+        auto physics=t.policy.get_method("physics")(inputs).toTuple();
+        t.grf_yaw=physics->elements()[0].toTensor();t.wrench_yaw=physics->elements()[2].toTensor();
+        t.diag.decoder_previous_total=v12(t.previous_total);
+        t.diag.predicted_grf_yaw=v12(t.grf_yaw.reshape({1,12}));
         if(!t.target.allFinite()||!t.nominal_ff.allFinite()||!t.explicit_state.isfinite().all().item<bool>()||!t.grf_yaw.isfinite().all().item<bool>()||!t.wrench_yaw.isfinite().all().item<bool>())
             throw std::runtime_error("Nonfinite HardPACT prediction");
         t.have_prediction=true;++t.diag.policy_updates;t.diag.inference_us=micros(infer);

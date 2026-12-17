@@ -1,0 +1,179 @@
+Go2 RSS-full model_17500 deployment
+==================================
+
+The December 17 export is the current default for HardPACT-enabled executables,
+both with no config argument and with ``--hardpact``, via
+``params/hardpact_rss_config.yaml``. Existing Nov29/liquid configurations remain
+available through explicit ``--config`` paths. ``HARDPACT=OFF`` builds still
+default to ``pact_config.yaml``. The runtime is native C++ with CPU TorchScript,
+Pinocchio and ProxQP.
+
+Compatibility and provenance
+----------------------------
+
+All 157 manifest entries were verified before integration. The nominal URDF,
+joint limits and qp_settings.json are byte-identical to the liquid handoff.
+The observation/history/action dimensions, scales, physical gains, 50/200 Hz
+schedule and 24/36-variable, 92/104-inequality QPs remain unchanged.
+
+RSS schema 20 introduces a FOURTH ``physics`` tensor: current initial bounded
+nominal total torque [Nm]. The controller inspects the loaded method schema
+once, before warmup. It retains the three-input path for older pinned exports.
+At each policy timestamp it runs forward, obtains the issued target/FF action,
+evaluates the export's float32 ``nominal`` helper at the initial q/qd, and then
+calls physics with both previous completed-substep torque and initial nominal
+torque. The previous torque is zero on reset; initial nominal is computed from
+the first real action. GRF uses both torque inputs; wrench uses only previous
+torque. Predictions and their conditioning snapshots are held across all four
+QP substeps, even though physical PD/QP assembly refresh at every substep.
+
+Warmup uses the same four-input signature without advancing rollout memory.
+No training delay is randomly injected into deployment: the new action is
+selected immediately. Training randomized zero or one 20 ms control interval;
+physical transport latency is still an unvalidated deployment difference.
+Neural BODY velocity remains the controller input, as explicitly requested;
+KF velocity is diagnostic. Training's fresh-state mechanics velocity is another
+known difference from the held 50 Hz neural velocity used here.
+
+Archive SHA256::
+
+  afe89943b79fc795743885cfd6fd714ccb36af965b6659f88e6a8b7d78b54d19
+
+Pinned SHA256.json digest::
+
+  67c6d72b66d76622d74c88a2fd41af06d44c8f0be0d8e6c50791a7dbb791f1f3
+
+Exported policy.pt SHA256::
+
+  8b857755349a545e227a645e2b4b10917a28d56db53f45d11dd531fc0ba38a5a
+
+The source checkpoint is ``Dec14_19-42-33_hard_pact_rss_full_isaaclab/model_17500.pt``
+(checkpoint SHA256 ``9dc19b0a39a0502c0f358add0037cf2d8228969ab2f1957e35244cfcad3fd3ae``).
+The local training ref inspected was ``origin/go2_sys_id`` at
+``a35208d29f4e2c650ef4baf23a3847531819d5f8``. Its existing working tree was not
+modified. The saved bundle preserves the shared explicit estimator; subsequent
+training-branch architecture changes are not substituted into this checkpoint.
+
+Training versus the smoke-test plant
+-----------------------------------
+
+The saved ``sysid_family_v1`` profile and the inspected training branch agree
+on the following nominal values (hip / thigh / calf). Independent family
+randomization spans +/-20%; this is an engineering margin, not a confidence
+interval. Each family value is shared across the four legs.
+
+* Armature [kg m²]: 1.194467e-7 / 0.006884025 / 0.024139085.
+* Viscous friction [Nm s/rad]: 0.10448624 / 0.24351030 / 0.23937210.
+* Coulomb friction [Nm]: 0.25441253 / 0.16358004 / 0.57338347.
+* Separate passive stiffness: [0, 0.005] Nm/rad, referenced to zero radians.
+
+The existing MuJoCo model instead uses 0.01 armature, 0.05 damping and 0.2
+frictionloss for all leg joints. The smoke test keeps this flat scene unchanged.
+It tests integration and observed behavior in that plant; it cannot establish
+hardware or IsaacLab fidelity. The controller's nominal URDF mechanics remain
+unchanged, as specified by the handoff; identified/randomized passive dynamics
+are not silently inserted into the QP.
+
+Build and run
+-------------
+
+From ``hcr_go2_deploy`` on this workstation::
+
+  ./scripts/prepare_hardpact.sh ../go2_rss_full_17500.zip
+  cmake -S . -B build/hardpact -DHARDPACT=ON -DCMAKE_BUILD_TYPE=Release \
+    -DPACT_TORCH_ROOT=/home/hcr/libtorch -DCMAKE_PREFIX_PATH=/opt/openrobots
+  cmake --build build/hardpact -j2
+  ctest --test-dir build/hardpact -R '^hardpact_rss_' --output-on-failure
+  ./build/hardpact/run_go2_deploy.sh --config params/hardpact_rss_config.yaml --dry-run 200
+
+The dry run creates no DDS transport. For the visual flat simulator, use two
+terminals, with the joystick available at the device in simulate/config.yaml::
+
+  cd ../hcr_unitree_mujoco
+  ./simulate/build/unitree_mujoco -i 1 -n lo -r go2 -s scene_flat.xml -j 1
+
+In the deployment repository::
+
+  ./build/hardpact/run_go2_deploy.sh --config params/hardpact_rss_config.yaml
+
+Use START, L1+R2, wait at least one second for standing, then L1+A to enter
+control. The selected checkpoint uses the existing joystick and logging paths.
+Jetson compilation is a separate, unvalidated target; see the CMakeLists.txt
+handoff comments. No physical hardware actuation is part of this validation.
+
+Validation results, December 17
+-------------------------------
+
+The Release deployment and all affected test executables built successfully.
+The three mechanics/QP/core suites and all nine controller/bridge/thread suites
+passed across Nov29, liquid and RSS. The added controller checks independently
+evaluate export outputs across three policy timestamps: initial nominal
+saturation, previous-substep feedback, reset, decoder-input/GRF holds and legacy
+three-input compatibility all pass. RSS neural schema/scales/buffers and the
+GRF-only dependence on the fourth torque input pass. The real executable also
+completed 200 mocked snapshots with no DDS initialization.
+
+The strict neural fixture suites remain failures (12/15 CTests pass overall).
+For RSS, action, latent and explicit outputs pass at batches 1 and 8. Batch-1
+GRF differs by up to 2.38419e-5 N; batch-8 GRF by 3.50475e-5 N; batch-8 raw/clipped
+wrench by 7.45058e-6 N/Nm. These four outputs fail the existing 2e-6 absolute /
+relative criterion. Batch-1 wrench passes. The discrepancy's cause has not been
+isolated; export used Torch 2.7.0, while this host uses LibTorch 2.8.0. No test
+tolerance, export weight or solver acceptance threshold was changed. The older
+two bundles retain their previously documented batch-8 decoder failures.
+
+Native headless MuJoCo used the actual controller/HardwareBridge and shared
+simulator actuator adapter with mocked transport, visual-startup sequence,
+prepared control thread, 1 ms physics and 5 ms control. QP was ON for both trials.
+No obstacles, disturbance, artificial deadline injection or simulator parameter
+retuning was used. These are short smoke tests, not long-duration qualification
+or a live GUI/joystick/DDS test.
+
+.. list-table:: Flat-ground smoke test
+   :header-rows: 1
+
+   * - Trial
+     - Duration
+     - Primary / recovery / fallback
+     - Minimum torso height
+     - Maximum tilt
+     - vx / vy / yaw-rate tracking RMS
+   * - Standing
+     - 5 s
+     - 1000 / 0 / 0
+     - 0.3170 m
+     - 0.0563 rad
+     - 0.0425 / 0.0064 m/s / 0.0052 rad/s
+   * - Walking, vx=0.5 m/s
+     - 10 s
+     - 2000 / 0 / 0
+     - 0.3086 m
+     - 0.0744 rad
+     - 0.1328 / 0.0763 m/s / 0.0376 rad/s
+
+Both completed with no falls, watchdog/deadline stops, actuator-limit violations,
+joint-envelope violations or MuJoCo warnings. Walking mean vx tracking error
+was -0.0980 m/s. Peak executed joint torque was 10.95 Nm standing and 15.38 Nm
+walking (from every 1 ms actuator sample). Torque reconstruction error stayed
+below 9.4e-7 Nm. No recovery
+solve was needed in simulation; its path was exercised by the numerical fixtures.
+
+Complete-bridge p50/p95/p99/max were 214/963/1295/1582 microseconds standing and
+227/1062/1466/2528 microseconds walking, with zero measured updates over 5 ms.
+Walking inference p50/p95/p99/max were 573/1064/1449/2017 microseconds; primary
+QP times were 105/219/294/550 microseconds. These are unpaced x86 compute
+measurements, not robot scheduling guarantees.
+
+Build, checksums, all test failures, timing summaries and both per-control /
+per-physics-step CSVs are retained under the ignored directory
+``docs/validation/rss_17500_2026_12_17/``. Reproduce the smoke tests from the
+deployment repository::
+
+  MUJOCO_PLUGIN_DIR=/usr/local/bin/mujoco_plugin \
+    ./build/hardpact/hardpact_mujoco_test params/hardpact_rss_config.yaml \
+    ../hcr_unitree_mujoco/unitree_robots/go2/scene_flat.xml \
+    5 0 1 0 --visual-startup --control-thread
+  MUJOCO_PLUGIN_DIR=/usr/local/bin/mujoco_plugin \
+    ./build/hardpact/hardpact_mujoco_test params/hardpact_rss_config.yaml \
+    ../hcr_unitree_mujoco/unitree_robots/go2/scene_flat.xml \
+    10 0.5 1 0 --visual-startup --control-thread

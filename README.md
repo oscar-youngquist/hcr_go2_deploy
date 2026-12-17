@@ -245,4 +245,8 @@ Visual startup support, the lit checkerboard scene, joystick launch commands
 and startup regression results are in [docs/VISUAL_STARTUP.rst](docs/VISUAL_STARTUP.rst).
 The live control-entry deadline fix and worker-thread regressions are in
 [docs/CONTROL_THREAD.rst](docs/CONTROL_THREAD.rst).
-The default PACT/DACT controller remains available with `HARDPACT=OFF`.
+Executables built with `HARDPACT=ON` now default to the Dec17 RSS-full model_17500
+(`params/hardpact_rss_config.yaml`), including when using `--hardpact`.
+Use `--config params/hardpact_config.yaml` for Nov29 or
+`--config params/hardpact_liquid_config.yaml` for the liquid checkpoint.
+The PACT/DACT controller remains the default with `HARDPACT=OFF`.

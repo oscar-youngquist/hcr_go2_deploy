@@ -17,9 +17,16 @@ int main(int argc, char **argv)
 {
     const fs::path executable = fs::weakly_canonical(fs::absolute(argv[0]));
     const fs::path package_root = executable.parent_path().parent_path();
-    fs::path config_file = package_root / "params" / "pact_config.yaml";
+    // HardPACT builds follow the current deployment checkpoint. Keep the
+    // legacy-only build usable without HardPACT or its model dependencies.
+#ifdef HARDPACT_ENABLED
+    constexpr const char* default_config = "hardpact_rss_config.yaml";
+#else
+    constexpr const char* default_config = "pact_config.yaml";
+#endif
+    fs::path config_file = package_root / "params" / default_config;
     // Support nested build directories without assuming executable depth.
-    if (!fs::exists(config_file)) config_file = fs::path(GO2_SOURCE_ROOT) / "params" / "pact_config.yaml";
+    if (!fs::exists(config_file)) config_file = fs::path(GO2_SOURCE_ROOT) / "params" / default_config;
     std::string interface;
     int dry_steps = 0;
     // Track presence separately from the step count: --dry-run 0 must reject,
@@ -27,11 +34,12 @@ int main(int argc, char **argv)
     bool dry_requested=false;
     for(int i=1;i<argc;++i) {
         const std::string arg=argv[i];
-        if(arg=="--hardpact") config_file=fs::path(GO2_SOURCE_ROOT)/"params"/"hardpact_config.yaml";
+        if(arg=="--hardpact") config_file=fs::path(GO2_SOURCE_ROOT)/"params"/"hardpact_rss_config.yaml";
         else if(arg=="--config"&&i+1<argc) config_file=argv[++i];
         else if(arg=="--dry-run"&&i+1<argc) {dry_requested=true;dry_steps=std::stoi(argv[++i]);}
         else if(arg=="--help") {
             std::cout<<"go2_deploy [hardware_interface] [--hardpact] [--config YAML] [--dry-run STEPS]\n";
+            std::cout<<"Default config: "<<default_config<<"; --hardpact selects hardpact_rss_config.yaml\n";
             return 0;
         } else if(arg.rfind("--",0)==0) {std::cerr<<"Unknown option: "<<arg<<'\n';return 1;}
         else interface=arg;
@@ -44,6 +52,7 @@ int main(int argc, char **argv)
 
     const bool real_robot = !interface.empty();
     if(dry_requested&&dry_steps<=0) {std::cerr<<"--dry-run steps must be positive\n";return 1;}
+    std::cout << "Using controller config: " << config_file << std::endl;
     // Dry run never initializes a DDS channel, regardless of interface args.
     if(!dry_requested) {
         if (real_robot) ChannelFactory::Instance()->Init(0, interface);

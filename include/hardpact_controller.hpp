@@ -33,6 +33,12 @@ public:
         // Held 50 Hz model velocity [m/s], BODY axes, actually used by dynamics
         // and QP tracking. This is distinct from the bridge's logged KF estimate.
         Eigen::Vector3d neural_velocity_body=Eigen::Vector3d::Zero();
+        // Decoder audit snapshots, held at 50 Hz (not extra CSV columns).
+        // nominal is only populated by the v3 export. All torque values are
+        // Nm; GRF is FR/FL/RR/RL x XYZ, yaw-local N, before contact masking.
+        hardpact::V12 decoder_previous_total=hardpact::V12::Zero();
+        hardpact::V12 decoder_nominal_total=hardpact::V12::Zero();
+        hardpact::V12 predicted_grf_yaw=hardpact::V12::Zero();
         double inference_us=0,dynamics_us=0,assembly_us=0,total_us=0;
         uint64_t policy_updates=0,substeps=0;
         bool deadline_nominal=false;

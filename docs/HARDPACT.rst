@@ -1,8 +1,14 @@
 Native Go2 HardPACT deployment
 =============================
 
-The default is the pinned Nov29 model_14000 controller. The compatible
-liquid-finetuned model_24000 is an explicit second choice. Read VALIDATION.rst
+The Dec17 RSS-full model_17500 is the default in HardPACT-enabled executables,
+including ``--hardpact``, via ``params/hardpact_rss_config.yaml``.
+See RSS_17500.rst for its four-input physics
+decoder, provenance, training randomization differences and smoke-test results.
+
+The pinned Nov29 model_14000 and liquid-finetuned model_24000 remain explicit
+choices via ``--config params/hardpact_config.yaml`` and
+``--config params/hardpact_liquid_config.yaml`` respectively. Read VALIDATION.rst
 and EXTENDED_VALIDATION.rst before
 hardware deployment. ``--dry-run`` constructs neither DDS channels nor the
 motion-switcher client. No physical robot was actuated during development.
@@ -13,6 +19,7 @@ Build and run
 From ``hcr_go2_deploy`` on the validation workstation::
 
   ./scripts/prepare_hardpact.sh ../nov29_14000_handoff.zip
+  ./scripts/prepare_hardpact.sh ../go2_rss_full_17500.zip
   cmake -S . -B build/hardpact -DHARDPACT=ON \
     -DCMAKE_BUILD_TYPE=Release -DPACT_TORCH_ROOT=/home/hcr/libtorch \
     -DCMAKE_PREFIX_PATH=/opt/openrobots
@@ -90,7 +97,7 @@ Existing DACT configuration, act_inference API, defaults and action clipping
 remain in PACTController. ``HARDPACT=OFF`` remains the default build. HardPACT
 uses its own YAML, never PACTRLCfg defaults. ``--config PATH`` selects a config;
 ``controller: hardpact`` selects the new controller. Changing the bundle fails
-closed unless one of the two pinned checksum manifests matches. Runtime Python
+closed unless one of the three pinned checksum manifests matches. Runtime Python
 is absent. Select the fine-tuned policy without replacing the original bundle::
 
   ./scripts/prepare_hardpact.sh ../liquid_finetuned_24000_handoff.zip
